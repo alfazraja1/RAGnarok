@@ -52,6 +52,7 @@ class RetrieveRequest(BaseModel):
     query: str
     top_k: int = 5
     access_level: str = "basic"
+    tenant_id: Optional[str] = None
     filters: Optional[dict] = None
 
 
@@ -94,6 +95,9 @@ async def retrieve(req: RetrieveRequest):
         # floor nothing after it can match either, so stop.
         if result.score < RELEVANCE_THRESHOLD:
             break
+        # Tenant isolation: only return chunks belonging to the caller's tenant.
+        if req.tenant_id and result.payload.get("tenant_id", "default") != req.tenant_id:
+            continue
         chunk_access = result.payload.get("access_level", "basic")
         chunk_level = ACCESS_HIERARCHY.get(chunk_access, 1)
         if user_level < chunk_level:

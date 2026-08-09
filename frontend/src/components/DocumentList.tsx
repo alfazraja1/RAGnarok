@@ -26,8 +26,16 @@ import {
   DeleteOutline,
   Autorenew,
   Warning,
+  CleaningServices,
 } from '@mui/icons-material';
-import { listDocuments, deleteDocument, reindexDocument } from '../services/api';
+import { listDocuments, deleteDocument, reindexDocument, runRetentionSweep } from '../services/api';
+
+const CLASSIFICATION_COLOR: Record<string, 'default' | 'success' | 'info' | 'warning' | 'error'> = {
+  public: 'success',
+  internal: 'info',
+  confidential: 'warning',
+  restricted: 'error',
+};
 import type { Document } from '../types';
 
 interface Props {
@@ -57,6 +65,21 @@ const DocumentList: React.FC<Props> = ({ refreshTrigger }) => {
   useEffect(() => {
     load();
   }, [load, refreshTrigger]);
+
+  const handleSweep = async () => {
+    setBusyId('__sweep__');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await runRetentionSweep();
+      setNotice(`Retention sweep: ${res.expired} document(s) expired, ${res.vectors_purged} vector set(s) purged`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Retention sweep failed');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleReindex = async (doc: Document) => {
     setBusyId(doc.id);
@@ -110,6 +133,18 @@ const DocumentList: React.FC<Props> = ({ refreshTrigger }) => {
 
   return (
     <Box>
+      <Button
+        size="small"
+        variant="outlined"
+        startIcon={<CleaningServices fontSize="small" />}
+        onClick={handleSweep}
+        disabled={!!busyId}
+        fullWidth
+        sx={{ mb: 1 }}
+      >
+        Run Retention Sweep
+      </Button>
+
       {error && (
         <Alert severity="error" sx={{ mb: 1, fontSize: '0.75rem', py: 0 }} onClose={() => setError(null)}>
           {error}
@@ -168,10 +203,21 @@ const DocumentList: React.FC<Props> = ({ refreshTrigger }) => {
                     <Box sx={{ display: 'flex', gap: 0.5, mt: 0.5, flexWrap: 'wrap' }}>
                       <Chip label={formatSize(doc.file_size)} size="small" variant="outlined" />
                       <Chip label={`${doc.chunk_count} chunks`} size="small" variant="outlined" />
+                      {doc.classification && (
+                        <Chip
+                          label={doc.classification}
+                          size="small"
+                          color={CLASSIFICATION_COLOR[doc.classification] || 'default'}
+                          variant="outlined"
+                        />
+                      )}
+                      {doc.version && doc.version > 1 && (
+                        <Chip label={`v${doc.version}`} size="small" variant="outlined" />
+                      )}
                       <Chip
-                        label={doc.status}
+                        label={doc.expired ? 'expired' : doc.status}
                         size="small"
-                        color={doc.status === 'embedded' ? 'success' : doc.status === 'chunked' ? 'warning' : 'default'}
+                        color={doc.expired ? 'error' : doc.status === 'embedded' ? 'success' : doc.status === 'chunked' ? 'warning' : 'default'}
                       />
                     </Box>
                   }

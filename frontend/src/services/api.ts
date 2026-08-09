@@ -100,12 +100,18 @@ export async function deleteSession(id: string): Promise<void> {
 export async function uploadDocument(
   file: File,
   department: string = 'general',
-  accessLevel: string = 'basic'
+  accessLevel: string = 'basic',
+  classification: string = 'internal',
+  retentionDays?: number
 ): Promise<{ document_id: string; filename: string; chunks_created: number }> {
   const formData = new FormData();
   formData.append('file', file);
   formData.append('department', department);
   formData.append('access_level', accessLevel);
+  formData.append('classification', classification);
+  if (retentionDays !== undefined && retentionDays !== null) {
+    formData.append('retention_days', String(retentionDays));
+  }
 
   const authHeaders: Record<string, string> = {};
   if (keycloak.token) {
@@ -149,6 +155,60 @@ export async function deleteDocument(documentId: string): Promise<void> {
     const errorText = await response.text();
     throw new Error(`Failed to delete document: ${response.statusText} - ${errorText}`);
   }
+}
+
+export interface EvalResult {
+  question: string;
+  answer: string;
+  faithfulness: number | null;
+  answer_relevance: number | null;
+  retrieval_relevance: number | null;
+  keyword_hit: number | null;
+  refused: boolean;
+}
+
+export interface EvalReport {
+  summary: {
+    count: number;
+    avg_faithfulness: number | null;
+    avg_answer_relevance: number | null;
+    avg_retrieval_relevance: number | null;
+    avg_keyword_hit: number | null;
+    refusal_rate: number;
+  };
+  results: EvalResult[];
+}
+
+export async function runEval(
+  testSet: { question: string; expected_keywords?: string[] }[]
+): Promise<EvalReport> {
+  const headers = await getHeaders();
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 600_000);
+  try {
+    const response = await fetch(`${API_BASE}/eval/run`, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({ test_set: testSet }),
+    });
+    if (!response.ok) {
+      const t = await response.text();
+      throw new Error(`Evaluation failed: ${response.statusText} - ${t}`);
+    }
+    return response.json();
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export async function runRetentionSweep(): Promise<{ status: string; expired: number; vectors_purged: number }> {
+  const headers = await getHeaders();
+  const response = await fetch(`${API_BASE}/governance/retention-sweep`, { method: 'POST', headers });
+  if (!response.ok) {
+    throw new Error(`Retention sweep failed: ${response.statusText}`);
+  }
+  return response.json();
 }
 
 export async function reindexDocument(
@@ -313,6 +373,23 @@ export async function getAuditStats(): Promise<AuditStats> {
   return response.json();
 }
 
+export async function exportAuditLogs(): Promise<void> {
+  const headers = await getAuthHeaders();
+  const response = await fetch(`${API_BASE}/audit/export`, { headers });
+  if (!response.ok) {
+    throw new Error(`Audit export failed: ${response.statusText}`);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'audit_logs.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 export async function getAuditLogs(limit = 50): Promise<AuditLog[]> {
   const headers = await getHeaders();
   const response = await fetch(`${API_BASE}/logs?limit=${limit}`, { headers });
@@ -366,7 +443,9 @@ export async function getServicesHealth(): Promise<ServiceHealthReport> {
 export async function ingestURL(
   url: string,
   department = 'general',
-  accessLevel = 'basic'
+  accessLevel = 'basic',
+  classification = 'internal',
+  retentionDays?: number
 ): Promise<URLIngestResponse['data']> {
   const headers = await getHeaders();
   const response = await fetch(`${API_BASE}/ingest-url`, {
@@ -376,6 +455,8 @@ export async function ingestURL(
       url,
       department,
       access_level: accessLevel,
+      classification,
+      retention_days: retentionDays ?? null,
     }),
   });
   if (!response.ok) {

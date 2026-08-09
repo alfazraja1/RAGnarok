@@ -1,19 +1,47 @@
 """RAGnarok Confidence Service — calculates confidence scores for generated answers."""
 
+import os
 import re
 
+import httpx
 from fastapi import FastAPI
 from pydantic import BaseModel
 
 app = FastAPI(title="RAGnarok Confidence Service", version="1.0.0")
 
-# Confidence weights from LLD
+EMBEDDING_SERVICE = os.getenv("EMBEDDING_SERVICE_URL", "http://localhost:8003")
+
+# Confidence weights. "groundedness" is a real embedding-based faithfulness
+# signal (does the answer actually match the retrieved context?), which is the
+# strongest indicator of a trustworthy, non-hallucinated answer.
 WEIGHTS = {
-    "retrieval_relevance": 0.35,
-    "context_coverage": 0.25,
-    "answer_coherence": 0.20,
+    "retrieval_relevance": 0.25,
+    "groundedness": 0.35,
+    "context_coverage": 0.10,
+    "answer_coherence": 0.10,
     "source_agreement": 0.20,
 }
+
+
+async def _groundedness(answer: str, chunks: list) -> float | None:
+    """Cosine similarity between the answer and the retrieved context (BGE
+    embeddings are normalized, so dot product == cosine). Returns None if the
+    embedding service is unavailable so the caller can fall back."""
+    context = " ".join(c.get("chunk_text", "") for c in chunks).strip()
+    if not answer.strip() or not context:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            ra = await client.post(f"{EMBEDDING_SERVICE}/embed-query", json={"text": answer[:2000]})
+            rc = await client.post(f"{EMBEDDING_SERVICE}/embed-query", json={"text": context[:4000]})
+        if ra.status_code == 200 and rc.status_code == 200:
+            va = ra.json()["embedding"]
+            vc = rc.json()["embedding"]
+            dot = sum(a * b for a, b in zip(va, vc))
+            return max(0.0, min(1.0, dot))
+    except Exception:
+        return None
+    return None
 
 # Phrases that signal the model could not ground an answer in the context.
 # When present, the answer is not trustworthy regardless of length/structure,
@@ -96,23 +124,31 @@ async def calculate_confidence(req: ScoreRequest):
     else:
         source_agreement = 0.3
 
-    # Calculate weighted overall score
-    overall = (
-        retrieval_relevance * WEIGHTS["retrieval_relevance"]
-        + context_coverage * WEIGHTS["context_coverage"]
-        + answer_coherence * WEIGHTS["answer_coherence"]
-        + source_agreement * WEIGHTS["source_agreement"]
-    )
+    # 5. Groundedness — real embedding-based faithfulness (answer vs context).
+    grounded = await _groundedness(req.answer, req.chunks)
+
+    # Weighted overall score, computed only over the signals we actually have
+    # (so an embedding outage cleanly falls back to the heuristic signals).
+    signals = {
+        "retrieval_relevance": retrieval_relevance,
+        "context_coverage": context_coverage,
+        "answer_coherence": answer_coherence,
+        "source_agreement": source_agreement,
+    }
+    if grounded is not None:
+        signals["groundedness"] = grounded
+    total_w = sum(WEIGHTS[k] for k in signals) or 1.0
+    overall = sum(signals[k] * WEIGHTS[k] for k in signals) / total_w
+
     # A refusal / ungrounded answer is never trustworthy: cap it hard so it
     # can't score MEDIUM/HIGH just because it happens to be long or cited.
     refused = _is_refusal(req.answer)
     if refused:
         overall = min(overall, 0.25)
-        # The answer isn't grounded in the sources, so the answer-support
-        # signals are zero, and no sub-signal should display above the capped
-        # overall (otherwise the breakdown contradicts the LOW score).
         answer_coherence = 0.0
         source_agreement = 0.0
+        if grounded is not None:
+            grounded = min(grounded, overall)
         context_coverage = min(context_coverage, overall)
         retrieval_relevance = min(retrieval_relevance, overall)
 
@@ -126,13 +162,17 @@ async def calculate_confidence(req: ScoreRequest):
     else:
         level = "MEDIUM"
 
+    breakdown = {
+        "retrieval_relevance": round(retrieval_relevance, 4),
+        "context_coverage": round(context_coverage, 4),
+        "answer_coherence": round(answer_coherence, 4),
+        "source_agreement": round(source_agreement, 4),
+    }
+    if grounded is not None:
+        breakdown["groundedness"] = round(grounded, 4)
+
     return {
         "overall": overall,
         "level": level,
-        "breakdown": {
-            "retrieval_relevance": round(retrieval_relevance, 4),
-            "context_coverage": round(context_coverage, 4),
-            "answer_coherence": round(answer_coherence, 4),
-            "source_agreement": round(source_agreement, 4),
-        },
+        "breakdown": breakdown,
     }

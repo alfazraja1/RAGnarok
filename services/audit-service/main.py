@@ -1,12 +1,14 @@
 """RAGnarok Audit & Query Logging Service — logs queries, responses, and latency metrics."""
 
 import os
+import io
+import csv
 import uuid
 import json
 from typing import Optional
 
 import psycopg2
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
 
 app = FastAPI(title="RAGnarok Audit Service", version="1.0.0")
@@ -43,6 +45,7 @@ class AuditLogRequest(BaseModel):
     request_id: Optional[str] = None
     user_id: str
     username: Optional[str] = None
+    tenant_id: Optional[str] = "default"
     query_text: str
     response_text: Optional[str] = None
     chunks_retrieved: Optional[list] = None
@@ -81,6 +84,8 @@ async def startup():
         cur.execute("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS escalated_at TIMESTAMP WITH TIME ZONE")
         cur.execute("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP WITH TIME ZONE")
         cur.execute("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS escalation_resolution TEXT")
+        cur.execute("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(255) DEFAULT 'default'")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_id ON audit_logs(tenant_id)")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS chat_sessions (
                 id UUID PRIMARY KEY,
@@ -121,12 +126,13 @@ async def create_log(req: AuditLogRequest):
         cur.execute(
             """INSERT INTO audit_logs (id, user_id, username, query_text, response_text,
                chunks_retrieved, confidence_score, confidence_level, latency_ms, model_used,
-               escalation_status)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+               escalation_status, tenant_id)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (log_id, req.user_id, req.username, req.query_text, req.response_text,
              json.dumps(req.chunks_retrieved or []), req.confidence_score,
              req.confidence_level, req.latency_ms, req.model_used,
-             "PENDING" if req.confidence_level == "LOW" else "NONE"),
+             "PENDING" if req.confidence_level == "LOW" else "NONE",
+             req.tenant_id or "default"),
         )
         conn.commit()
     finally:
@@ -136,18 +142,28 @@ async def create_log(req: AuditLogRequest):
 
 
 @app.get("/logs")
-async def get_logs(limit: int = 50):
-    """Retrieve recent audit logs."""
+async def get_logs(limit: int = 50, tenant_id: Optional[str] = None):
+    """Retrieve recent audit logs (optionally scoped to a tenant)."""
     conn = get_db()
     try:
         cur = conn.cursor()
-        cur.execute(
-            """SELECT id, user_id, username, query_text, response_text,
-                      confidence_score, confidence_level, latency_ms, model_used,
-                      escalation_status, created_at
-               FROM audit_logs ORDER BY created_at DESC LIMIT %s""",
-            (limit,),
-        )
+        if tenant_id:
+            cur.execute(
+                """SELECT id, user_id, username, query_text, response_text,
+                          confidence_score, confidence_level, latency_ms, model_used,
+                          escalation_status, created_at
+                   FROM audit_logs WHERE COALESCE(tenant_id, 'default') = %s
+                   ORDER BY created_at DESC LIMIT %s""",
+                (tenant_id, limit),
+            )
+        else:
+            cur.execute(
+                """SELECT id, user_id, username, query_text, response_text,
+                          confidence_score, confidence_level, latency_ms, model_used,
+                          escalation_status, created_at
+                   FROM audit_logs ORDER BY created_at DESC LIMIT %s""",
+                (limit,),
+            )
         rows = cur.fetchall()
         return {
             "logs": [
@@ -173,12 +189,14 @@ async def get_logs(limit: int = 50):
 
 
 @app.get("/logs/stats")
-async def get_stats():
-    """Get query statistics."""
+async def get_stats(tenant_id: Optional[str] = None):
+    """Get query statistics (optionally scoped to a tenant)."""
     conn = get_db()
     try:
         cur = conn.cursor()
-        cur.execute("""
+        where = "WHERE COALESCE(tenant_id, 'default') = %s" if tenant_id else ""
+        params = (tenant_id,) if tenant_id else ()
+        cur.execute(f"""
             SELECT
                 COUNT(*) as total_queries,
                 AVG(latency_ms) as avg_latency,
@@ -188,8 +206,8 @@ async def get_stats():
                 COUNT(CASE WHEN confidence_level = 'LOW' THEN 1 END) as low_confidence,
                 COUNT(CASE WHEN escalation_status = 'PENDING' THEN 1 END) as pending_escalations,
                 COUNT(CASE WHEN escalation_status = 'RESOLVED' THEN 1 END) as resolved_escalations
-            FROM audit_logs
-        """)
+            FROM audit_logs {where}
+        """, params)
         row = cur.fetchone()
         return {
             "total_queries": row[0],
@@ -375,3 +393,70 @@ async def delete_session(session_id: str, user_id: str):
         release_db(conn)
 
     return {"status": "deleted", "id": session_id}
+
+
+@app.get("/logs/export")
+async def export_logs(tenant_id: Optional[str] = None):
+    """Export the audit trail as CSV (optionally scoped to a tenant)."""
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        if tenant_id:
+            cur.execute(
+                """SELECT id, user_id, username, query_text, response_text,
+                          confidence_score, confidence_level, latency_ms, model_used,
+                          escalation_status, created_at
+                   FROM audit_logs WHERE COALESCE(tenant_id, 'default') = %s
+                   ORDER BY created_at DESC""",
+                (tenant_id,),
+            )
+        else:
+            cur.execute(
+                """SELECT id, user_id, username, query_text, response_text,
+                          confidence_score, confidence_level, latency_ms, model_used,
+                          escalation_status, created_at
+                   FROM audit_logs ORDER BY created_at DESC"""
+            )
+        rows = cur.fetchall()
+    finally:
+        release_db(conn)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "user_id", "username", "query_text", "response_text",
+        "confidence_score", "confidence_level", "latency_ms", "model_used",
+        "escalation_status", "created_at",
+    ])
+    for r in rows:
+        writer.writerow([
+            str(r[0]), r[1], r[2], r[3], (r[4] or "")[:2000],
+            r[5], r[6], r[7], r[8], r[9],
+            r[10].isoformat() if r[10] else "",
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=audit_logs.csv"},
+    )
+
+
+@app.delete("/users/{user_id}/data")
+async def purge_user_data(user_id: str):
+    """Right-to-be-forgotten: delete a user's audit logs and chat sessions."""
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM audit_logs WHERE user_id = %s", (user_id,))
+        audit_deleted = cur.rowcount
+        cur.execute("DELETE FROM chat_sessions WHERE user_id = %s", (user_id,))
+        sessions_deleted = cur.rowcount
+        conn.commit()
+    finally:
+        release_db(conn)
+    return {
+        "status": "purged",
+        "user_id": user_id,
+        "audit_logs_deleted": audit_deleted,
+        "chat_sessions_deleted": sessions_deleted,
+    }

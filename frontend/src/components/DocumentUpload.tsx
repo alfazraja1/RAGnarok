@@ -28,7 +28,11 @@ const DocumentUpload: React.FC<Props> = ({ onUploadComplete }) => {
   const [error, setError] = useState<string | null>(null);
   const [department, setDepartment] = useState('general');
   const [accessLevel, setAccessLevel] = useState('basic');
+  const [classification, setClassification] = useState('internal');
+  const [retention, setRetention] = useState('');
   const [url, setUrl] = useState('');
+
+  const retentionDays = retention.trim() === '' ? undefined : Number(retention);
 
   const handleFileChange = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -39,7 +43,7 @@ const DocumentUpload: React.FC<Props> = ({ onUploadComplete }) => {
     setResult(null);
 
     try {
-      const data = await uploadDocument(file, department, accessLevel);
+      const data = await uploadDocument(file, department, accessLevel, classification, retentionDays);
       setResult({ filename: data.filename, chunks: data.chunks_created });
       onUploadComplete?.();
     } catch (err) {
@@ -47,7 +51,7 @@ const DocumentUpload: React.FC<Props> = ({ onUploadComplete }) => {
     } finally {
       setUploading(false);
     }
-  }, [department, accessLevel, onUploadComplete]);
+  }, [department, accessLevel, classification, retentionDays, onUploadComplete]);
 
   const handleUrlSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,7 +70,7 @@ const DocumentUpload: React.FC<Props> = ({ onUploadComplete }) => {
     setResult(null);
 
     try {
-      const data = await ingestURL(url, department, accessLevel);
+      const data = await ingestURL(url, department, accessLevel, classification, retentionDays);
       setResult({ filename: data.filename, chunks: data.chunks_created });
       setUrl('');
       onUploadComplete?.();
@@ -75,7 +79,7 @@ const DocumentUpload: React.FC<Props> = ({ onUploadComplete }) => {
     } finally {
       setUploading(false);
     }
-  }, [url, department, accessLevel, onUploadComplete]);
+  }, [url, department, accessLevel, classification, retentionDays, onUploadComplete]);
 
   return (
     <Paper sx={{ p: 2, mb: 2 }}>
@@ -105,6 +109,29 @@ const DocumentUpload: React.FC<Props> = ({ onUploadComplete }) => {
             <MenuItem value="full">Full</MenuItem>
           </Select>
         </FormControl>
+      </Box>
+
+      <Box sx={{ display: 'flex', gap: 1, mb: 1.5, flexWrap: 'wrap' }}>
+        <FormControl size="small" sx={{ minWidth: 120, flex: 1 }}>
+          <InputLabel>Classification</InputLabel>
+          <Select value={classification} label="Classification" onChange={(e) => setClassification(e.target.value)}>
+            <MenuItem value="public">Public</MenuItem>
+            <MenuItem value="internal">Internal</MenuItem>
+            <MenuItem value="confidential">Confidential</MenuItem>
+            <MenuItem value="restricted">Restricted</MenuItem>
+          </Select>
+        </FormControl>
+
+        <TextField
+          size="small"
+          label="Retention (days)"
+          type="number"
+          placeholder="∞"
+          value={retention}
+          onChange={(e) => setRetention(e.target.value)}
+          sx={{ minWidth: 120, flex: 1 }}
+          helperText="blank = keep forever"
+        />
       </Box>
 
       <Tabs

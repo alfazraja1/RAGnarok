@@ -106,6 +106,20 @@ async def list_feedback():
         release_db(conn)
 
 
+@app.delete("/users/{user_id}/data")
+async def purge_user_feedback(user_id: str):
+    """Right-to-be-forgotten: delete a user's feedback entries."""
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM feedback WHERE user_id = %s", (user_id,))
+        deleted = cur.rowcount
+        conn.commit()
+    finally:
+        release_db(conn)
+    return {"status": "purged", "user_id": user_id, "feedback_deleted": deleted}
+
+
 @app.get("/feedback/stats")
 async def feedback_stats():
     """Summarize feedback quality signals for the admin dashboard."""

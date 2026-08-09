@@ -46,6 +46,7 @@ import {
   WifiOff,
   Delete,
   VpnKey,
+  Download,
 } from '@mui/icons-material';
 import {
   getAuditLogs,
@@ -54,6 +55,8 @@ import {
   getFeedbackStats,
   getServicesHealth,
   resolveEscalation,
+  exportAuditLogs,
+  runEval,
   getServiceLogs,
   onboardUser,
   getUsers,
@@ -64,7 +67,7 @@ import {
   getConfluenceLivePages,
   syncConfluencePages,
 } from '../services/api';
-import type { User, JiraLiveIssue, ConfluenceLivePage } from '../services/api';
+import type { User, JiraLiveIssue, ConfluenceLivePage, EvalReport } from '../services/api';
 import keycloak from '../services/keycloak';
 import type {
   AuditLog,
@@ -1277,6 +1280,119 @@ const ConfluenceIntegrationTab: React.FC = () => {
 };
 
 
+// ─── Evaluation Tab ────────────────────────────────────────────────────────
+const EvaluationTab: React.FC = () => {
+  const [input, setInput] = useState('How do I reset the VPN?\nWhat is the capital of France?');
+  const [report, setReport] = useState<EvalReport | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const runEvaluation = async () => {
+    const testSet = input
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [q, kws] = line.split('|');
+        return {
+          question: q.trim(),
+          expected_keywords: kws ? kws.split(',').map((k) => k.trim()).filter(Boolean) : undefined,
+        };
+      });
+    if (!testSet.length) return;
+    setLoading(true);
+    setError(null);
+    setReport(null);
+    try {
+      const r = await runEval(testSet);
+      setReport(r);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Evaluation failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const pct = (v: number | null) => (v == null ? '—' : `${Math.round(v * 100)}%`);
+  const s = report?.summary;
+
+  return (
+    <Box sx={{ p: 3 }}>
+      <Typography variant="h6" sx={{ fontWeight: 700, mb: 1 }}>RAG Evaluation Harness</Typography>
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+        Runs each question through the pipeline and scores faithfulness (answer↔context),
+        answer relevance (answer↔question), retrieval relevance, keyword hit-rate, and refusals.
+        One question per line; optional expected keywords after a “|” (comma-separated).
+      </Typography>
+
+      <TextField
+        label="Test questions"
+        value={input}
+        onChange={(e) => setInput(e.target.value)}
+        multiline
+        minRows={3}
+        fullWidth
+        size="small"
+        sx={{ mb: 1.5 }}
+        placeholder="How do I reset the VPN? | restart, client"
+      />
+      <Button variant="contained" onClick={runEvaluation} disabled={loading} sx={{ mb: 2 }}>
+        {loading ? <CircularProgress size={22} color="inherit" /> : 'Run Evaluation'}
+      </Button>
+
+      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+
+      {s && (
+        <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 1.5, mb: 2 }}>
+          {[
+            { label: 'Questions', value: String(s.count) },
+            { label: 'Faithfulness', value: pct(s.avg_faithfulness) },
+            { label: 'Answer Relevance', value: pct(s.avg_answer_relevance) },
+            { label: 'Retrieval Relevance', value: pct(s.avg_retrieval_relevance) },
+            { label: 'Keyword Hit', value: pct(s.avg_keyword_hit) },
+            { label: 'Refusal Rate', value: pct(s.refusal_rate) },
+          ].map(({ label, value }) => (
+            <Paper key={label} sx={{ p: 1.5 }}>
+              <Typography variant="caption" color="text.secondary">{label}</Typography>
+              <Typography variant="h6" sx={{ fontWeight: 700 }}>{value}</Typography>
+            </Paper>
+          ))}
+        </Box>
+      )}
+
+      {report && (
+        <Table size="small">
+          <TableHead>
+            <TableRow>
+              <TableCell>Question</TableCell>
+              <TableCell>Faithful.</TableCell>
+              <TableCell>Ans.Rel.</TableCell>
+              <TableCell>Retr.Rel.</TableCell>
+              <TableCell>KW</TableCell>
+              <TableCell>Refused</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {report.results.map((r, i) => (
+              <TableRow key={i}>
+                <TableCell><Typography variant="body2" sx={{ maxWidth: 320 }}>{r.question}</Typography></TableCell>
+                <TableCell>{pct(r.faithfulness)}</TableCell>
+                <TableCell>{pct(r.answer_relevance)}</TableCell>
+                <TableCell>{pct(r.retrieval_relevance)}</TableCell>
+                <TableCell>{pct(r.keyword_hit)}</TableCell>
+                <TableCell>
+                  <Chip label={r.refused ? 'yes' : 'no'} size="small" color={r.refused ? 'default' : 'success'} variant="outlined" />
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </Box>
+  );
+};
+
+
 // ─── Main Dashboard ───────────────────────────────────────────────────────
 const AdminDashboard: React.FC = () => {
   const [tab, setTab] = useState(0);
@@ -1341,6 +1457,7 @@ const AdminDashboard: React.FC = () => {
           <Tab label="Manage Users" />
           <Tab label="Jira Integration" />
           <Tab label="Confluence Integration" />
+          <Tab label="Evaluation" />
         </Tabs>
       </Box>
 
@@ -1349,6 +1466,21 @@ const AdminDashboard: React.FC = () => {
         <Box sx={{ flex: 1, overflow: 'auto', p: 3 }}>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
             <Typography variant="h5" sx={{ fontWeight: 700, flex: 1 }}>Admin Metrics</Typography>
+            <Button
+              startIcon={<Download />}
+              variant="outlined"
+              size="small"
+              sx={{ mr: 1 }}
+              onClick={async () => {
+                try {
+                  await exportAuditLogs();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Audit export failed');
+                }
+              }}
+            >
+              Export Audit CSV
+            </Button>
             <Button startIcon={<Refresh />} variant="outlined" size="small" onClick={loadDashboard} disabled={loading}>
               {loading ? 'Refreshing…' : 'Refresh'}
             </Button>
@@ -1501,6 +1633,9 @@ const AdminDashboard: React.FC = () => {
 
       {/* Confluence Integration tab */}
       {tab === 6 && <Box sx={{ flex: 1, overflow: 'auto' }}><ConfluenceIntegrationTab /></Box>}
+
+      {/* Evaluation tab */}
+      {tab === 7 && <Box sx={{ flex: 1, overflow: 'auto' }}><EvaluationTab /></Box>}
     </Box>
   );
 };

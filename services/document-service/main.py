@@ -2,7 +2,8 @@
 
 import os
 import uuid
-from datetime import datetime
+from typing import Optional
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 import json
@@ -56,6 +57,23 @@ def release_db(conn):
     _get_pool().putconn(conn)
 
 
+@app.on_event("startup")
+async def startup():
+    """Ensure the tenant_id column exists (multi-tenant isolation) on existing volumes."""
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(255) DEFAULT 'default'")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_documents_tenant_id ON documents(tenant_id)")
+        # ─── Data governance columns ───
+        cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1")
+        cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS classification VARCHAR(50) DEFAULT 'internal'")
+        cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE")
+        conn.commit()
+    finally:
+        release_db(conn)
+
+
 def get_media_type(file_type: str) -> str:
     return {
         "pdf": "application/pdf",
@@ -76,6 +94,16 @@ class URLIngestInput(BaseModel):
     uploaded_by: str = "anonymous"
     department: str = "general"
     access_level: str = "basic"
+    tenant_id: str = "default"
+    classification: str = "internal"
+    retention_days: Optional[int] = None
+
+
+def _expiry_from_retention(retention_days: Optional[int]):
+    """Compute an expires_at timestamp from a retention period in days."""
+    if retention_days is None:
+        return None
+    return datetime.now(timezone.utc) + timedelta(days=max(0, retention_days))
 
 
 def clean_html(html_content: str) -> tuple[str, str]:
@@ -150,10 +178,12 @@ async def ingest_url(req: URLIngestInput):
         cur = conn.cursor()
         cur.execute(
             """INSERT INTO documents (id, filename, file_type, file_size, minio_path,
-               uploaded_by, department, access_level, status, metadata)
-               VALUES (%s, %s, 'url', %s, %s, %s, %s, %s, 'uploaded', %s)""",
+               uploaded_by, department, access_level, status, metadata, tenant_id,
+               classification, expires_at)
+               VALUES (%s, %s, 'url', %s, %s, %s, %s, %s, 'uploaded', %s, %s, %s, %s)""",
             (doc_id, filename, file_size, minio_path,
-             req.uploaded_by, req.department, req.access_level, metadata_json),
+             req.uploaded_by, req.department, req.access_level, metadata_json, req.tenant_id,
+             req.classification, _expiry_from_retention(req.retention_days)),
         )
         conn.commit()
     finally:
@@ -174,6 +204,9 @@ async def upload_document(
     uploaded_by: str = Form("anonymous"),
     department: str = Form("general"),
     access_level: str = Form("basic"),
+    tenant_id: str = Form("default"),
+    classification: str = Form("internal"),
+    retention_days: Optional[int] = Form(None),
 ):
     """Upload a document to MinIO and store metadata in PostgreSQL."""
     doc_id = str(uuid.uuid4())
@@ -206,10 +239,12 @@ async def upload_document(
         cur = conn.cursor()
         cur.execute(
             """INSERT INTO documents (id, filename, file_type, file_size, minio_path,
-               uploaded_by, department, access_level, status)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'uploaded')""",
+               uploaded_by, department, access_level, status, tenant_id,
+               classification, expires_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'uploaded', %s, %s, %s)""",
             (doc_id, filename, file_ext, file_size, minio_path,
-             uploaded_by, department, access_level),
+             uploaded_by, department, access_level, tenant_id,
+             classification, _expiry_from_retention(retention_days)),
         )
         conn.commit()
     finally:
@@ -225,19 +260,28 @@ async def upload_document(
 
 
 @app.get("/documents")
-async def list_documents():
-    """List all documents."""
+async def list_documents(tenant_id: Optional[str] = None):
+    """List documents, optionally scoped to a tenant."""
     conn = get_db()
     try:
         cur = conn.cursor()
-        cur.execute(
-            """SELECT id, filename, file_type, file_size, status, department,
-                      access_level, uploaded_by, chunk_count, created_at
-               FROM documents ORDER BY created_at DESC"""
-        )
+        cols = """id, filename, file_type, file_size, status, department,
+                  access_level, uploaded_by, chunk_count, created_at,
+                  COALESCE(version, 1), COALESCE(classification, 'internal'), expires_at"""
+        if tenant_id:
+            cur.execute(
+                f"""SELECT {cols} FROM documents WHERE COALESCE(tenant_id, 'default') = %s
+                    ORDER BY created_at DESC""",
+                (tenant_id,),
+            )
+        else:
+            cur.execute(f"SELECT {cols} FROM documents ORDER BY created_at DESC")
         rows = cur.fetchall()
+        now = datetime.now(timezone.utc)
         documents = []
         for row in rows:
+            expires_at = row[12]
+            expired = bool(expires_at and expires_at < now)
             documents.append({
                 "id": str(row[0]),
                 "filename": row[1],
@@ -249,6 +293,10 @@ async def list_documents():
                 "uploaded_by": row[7],
                 "chunk_count": row[8],
                 "created_at": row[9].isoformat() if row[9] else None,
+                "version": row[10],
+                "classification": row[11],
+                "expires_at": expires_at.isoformat() if expires_at else None,
+                "expired": expired,
             })
         return {"documents": documents}
     finally:
@@ -301,7 +349,9 @@ async def get_document_meta(document_id: str):
     try:
         cur = conn.cursor()
         cur.execute(
-            """SELECT id, filename, file_type, minio_path, department, access_level, status
+            """SELECT id, filename, file_type, minio_path, department, access_level, status,
+                      COALESCE(tenant_id, 'default'), COALESCE(version, 1),
+                      COALESCE(classification, 'internal'), expires_at
                FROM documents WHERE id = %s""",
             (document_id,),
         )
@@ -316,6 +366,10 @@ async def get_document_meta(document_id: str):
             "department": row[4],
             "access_level": row[5],
             "status": row[6],
+            "tenant_id": row[7],
+            "version": row[8],
+            "classification": row[9],
+            "expires_at": row[10].isoformat() if row[10] else None,
         }
     finally:
         release_db(conn)
@@ -346,3 +400,42 @@ async def delete_document(document_id: str):
         print(f"MinIO delete failed for {minio_path}: {e}")
 
     return {"status": "deleted", "document_id": document_id}
+
+
+@app.post("/documents/{document_id}/bump-version")
+async def bump_version(document_id: str):
+    """Increment a document's version (called after a successful re-index)."""
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE documents SET version = COALESCE(version, 1) + 1, updated_at = NOW() "
+            "WHERE id = %s RETURNING version",
+            (document_id,),
+        )
+        row = cur.fetchone()
+        conn.commit()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        return {"status": "ok", "document_id": document_id, "version": row[0]}
+    finally:
+        release_db(conn)
+
+
+@app.post("/governance/mark-expired")
+async def mark_expired():
+    """Mark documents whose retention has lapsed as 'expired'. Returns the
+    affected document ids so the caller can purge their vectors."""
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE documents SET status = 'expired' "
+            "WHERE expires_at IS NOT NULL AND expires_at < NOW() AND status <> 'expired' "
+            "RETURNING id"
+        )
+        ids = [str(r[0]) for r in cur.fetchall()]
+        conn.commit()
+        return {"expired_document_ids": ids, "count": len(ids)}
+    finally:
+        release_db(conn)
