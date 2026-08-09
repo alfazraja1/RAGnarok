@@ -15,6 +15,7 @@ export interface ConfidenceBreakdown {
   context_coverage: number;
   answer_coherence: number;
   source_agreement: number;
+  groundedness?: number;
 }
 
 export interface Confidence {
@@ -58,6 +59,10 @@ export interface Document {
   uploaded_by: string;
   chunk_count: number;
   created_at: string;
+  version?: number;
+  classification?: string;
+  expires_at?: string | null;
+  expired?: boolean;
 }
 
 export interface ChatMessage {

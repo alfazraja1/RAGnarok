@@ -269,6 +269,8 @@ services:
     build: ./services/confidence-service
     ports:
       - "8008:8008"
+    environment:
+      EMBEDDING_SERVICE_URL: http://embedding-service:8003
     networks:
       - ragnarok
 

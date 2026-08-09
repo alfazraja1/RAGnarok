@@ -24,6 +24,30 @@ CHUNK_OVERLAP = 100  # tokens
 
 encoding = tiktoken.get_encoding("cl100k_base")
 
+# ─── PII redaction (applied at ingestion so PII is never stored/embedded) ─────
+import re
+
+PII_REDACTION = os.getenv("PII_REDACTION", "true").lower() in ("1", "true", "yes")
+
+_PII_PATTERNS = [
+    ("[REDACTED_EMAIL]", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("[REDACTED_CARD]", re.compile(r"\b(?:\d[ -]*?){13,16}\b")),
+    ("[REDACTED_SSN]", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    ("[REDACTED_PHONE]", re.compile(r"\b(?:\+?\d{1,3}[ -]?)?(?:\(?\d{3}\)?[ -]?)\d{3}[ -]?\d{4}\b")),
+    ("[REDACTED_AWS_KEY]", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("[REDACTED_SECRET]", re.compile(r"\b(?:sk|xox[baprs]|ghp|gho|AIza)[A-Za-z0-9_\-]{16,}\b")),
+]
+
+
+def redact_pii(text: str) -> str:
+    """Replace emails, cards, SSNs, phones, and common secret/key formats."""
+    if not PII_REDACTION or not text:
+        return text
+    # SSN before card/phone so the digit-run patterns don't swallow it.
+    for repl, pattern in sorted(_PII_PATTERNS, key=lambda p: p[0] != "[REDACTED_SSN]"):
+        text = pattern.sub(repl, text)
+    return text
+
 
 def get_minio_client():
     return Minio(
@@ -146,7 +170,7 @@ async def chunk_document(req: ChunkRequest):
     all_chunks = []
     global_idx = 0
     for page_data in pages:
-        page_chunks = chunk_text(page_data["text"], page_data["page"])
+        page_chunks = chunk_text(redact_pii(page_data["text"]), page_data["page"])
         for c in page_chunks:
             c["chunk_index"] = global_idx
             global_idx += 1

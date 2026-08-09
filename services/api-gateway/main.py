@@ -148,12 +148,15 @@ def extract_adf_text(node) -> str:
     return ""
 
 _jwks_cache: dict = {}
+_jwks_fetched_at: float = 0.0
+JWKS_TTL_SECONDS = float(os.getenv("JWKS_TTL_SECONDS", "3600"))
 
 
-async def get_keycloak_public_key():
-    """Fetch Keycloak JWKS for token validation."""
-    global _jwks_cache
-    if _jwks_cache:
+async def get_keycloak_public_key(force_refresh: bool = False):
+    """Fetch (and cache with TTL) the Keycloak JWKS used to verify tokens."""
+    global _jwks_cache, _jwks_fetched_at
+    now = time.time()
+    if not force_refresh and _jwks_cache and (now - _jwks_fetched_at) < JWKS_TTL_SECONDS:
         return _jwks_cache
     async with httpx.AsyncClient() as client:
         try:
@@ -161,39 +164,41 @@ async def get_keycloak_public_key():
                 f"{KEYCLOAK_URL}/realms/{KEYCLOAK_REALM}/protocol/openid-connect/certs",
                 timeout=10.0,
             )
-            _jwks_cache = resp.json()
-            return _jwks_cache
-        except Exception:
-            return None
+            if resp.status_code == 200:
+                _jwks_cache = resp.json()
+                _jwks_fetched_at = now
+        except Exception as e:
+            logger.warning(f"JWKS fetch failed: {e}")
+    # Return whatever we have (possibly stale); caller fails closed if empty.
+    return _jwks_cache or None
+
+
+def _find_signing_key(jwks: dict, token: str):
+    kid = jwt.get_unverified_header(token).get("kid")
+    return next((k for k in (jwks or {}).get("keys", []) if k.get("kid") == kid), None)
 
 
 async def validate_token(request: Request) -> dict:
-    """Validate JWT token from Authorization header."""
+    """Validate a JWT from the Authorization header. Fails closed — an
+    unverifiable token is NEVER accepted (no insecure dev fallback)."""
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
 
     token = auth_header.split(" ", 1)[1]
     jwks = await get_keycloak_public_key()
-
     if not jwks:
-        # Fallback: decode without verification in dev mode
-        try:
-            payload = jwt.get_unverified_claims(token)
-            return payload
-        except JWTError:
-            raise HTTPException(status_code=401, detail="Invalid token")
+        # Cannot verify → refuse. Do not decode unverified tokens.
+        raise HTTPException(status_code=503, detail="Authentication service unavailable; cannot verify token")
 
     try:
-        unverified_header = jwt.get_unverified_header(token)
-        kid = unverified_header.get("kid")
-        key = None
-        for k in jwks.get("keys", []):
-            if k["kid"] == kid:
-                key = k
-                break
+        key = _find_signing_key(jwks, token)
         if not key:
-            raise HTTPException(status_code=401, detail="Key not found")
+            # Signing keys may have rotated — refresh once and retry.
+            jwks = await get_keycloak_public_key(force_refresh=True)
+            key = _find_signing_key(jwks, token) if jwks else None
+        if not key:
+            raise HTTPException(status_code=401, detail="Token signing key not found")
 
         payload = jwt.decode(
             token,
@@ -203,8 +208,25 @@ async def validate_token(request: Request) -> dict:
             options={"verify_aud": False},
         )
         return payload
+    except HTTPException:
+        raise
     except JWTError as e:
         raise HTTPException(status_code=401, detail=f"Token validation failed: {str(e)}")
+
+
+def resolve_tenant(token_payload: dict) -> str:
+    """Determine a user's tenant for isolation.
+
+    Priority: explicit `tenant` claim → email domain → 'default'. This lets you
+    run one deployment for many orgs where each org's users only see their data.
+    """
+    claim = token_payload.get("tenant") or token_payload.get("tenant_id")
+    if claim:
+        return str(claim).strip().lower()
+    email = token_payload.get("email", "") or ""
+    if "@" in email:
+        return email.split("@", 1)[1].strip().lower()
+    return "default"
 
 
 def extract_user_info(token_payload: dict) -> dict:
@@ -217,7 +239,46 @@ def extract_user_info(token_payload: dict) -> dict:
         "email": token_payload.get("email", ""),
         "roles": realm_roles,
         "access_level": access_level,
+        "tenant_id": resolve_tenant(token_payload),
     }
+
+
+# ─── RBAC access hierarchy (must match retrieval-service) ─────
+ACCESS_HIERARCHY = {
+    "basic": 1, "standard": 2, "elevated": 3, "extended": 4,
+    "full": 5, "admin": 5, "user": 2,
+}
+
+
+def _access_rank(level: str) -> int:
+    return ACCESS_HIERARCHY.get((level or "basic").lower(), 1)
+
+
+# ─── Simple per-user rate limiting (fixed window, in-process) ─
+RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_MAX", "30"))          # requests
+RATE_LIMIT_WINDOW = float(os.getenv("RATE_LIMIT_WINDOW", "60"))  # seconds
+_rate_state: dict = {}
+
+# Retention automation: how often (seconds) to auto-expire documents past their
+# retention. 0 disables the scheduler (manual sweep endpoint still works).
+RETENTION_SWEEP_INTERVAL = int(os.getenv("RETENTION_SWEEP_INTERVAL", "0"))
+
+
+def enforce_rate_limit(user_id: str):
+    """Raise 429 if the user exceeded RATE_LIMIT_MAX requests in the window."""
+    now = time.time()
+    window_start, count = _rate_state.get(user_id, (now, 0))
+    if now - window_start >= RATE_LIMIT_WINDOW:
+        window_start, count = now, 0
+    count += 1
+    _rate_state[user_id] = (window_start, count)
+    if count > RATE_LIMIT_MAX:
+        retry_after = int(RATE_LIMIT_WINDOW - (now - window_start)) + 1
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({RATE_LIMIT_MAX}/{int(RATE_LIMIT_WINDOW)}s). Retry in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 # ─── Models ──────────────────────────────────────────────────
@@ -249,6 +310,8 @@ class URLIngestRequest(BaseModel):
     url: str
     department: str = "general"
     access_level: str = "basic"
+    classification: str = "internal"
+    retention_days: Optional[int] = None
 
 
 class OnboardUserRequest(BaseModel):
@@ -425,6 +488,7 @@ async def query(req: QueryRequest, token_payload: dict = Depends(validate_token)
     request_id = str(uuid.uuid4())
     start = time.time()
     user = extract_user_info(token_payload)
+    enforce_rate_limit(user["user_id"])
     logger.info(f"[{request_id}] Query received from user '{user['username']}': {req.query[:100]}")
 
     # Answer greetings / identity / founder questions directly, before RAG.
@@ -442,6 +506,7 @@ async def query(req: QueryRequest, token_payload: dict = Depends(validate_token)
                 "query": req.query,
                 "top_k": 3,
                 "access_level": user["access_level"],
+                "tenant_id": user["tenant_id"],
                 "filters": req.filters,
             },
         )
@@ -751,6 +816,7 @@ Content:
                 json={
                     "user_id": user["user_id"],
                     "username": user["username"],
+                    "tenant_id": user["tenant_id"],
                     "request_id": request_id,
                     "query_text": req.query,
                     "response_text": citation_data.get("cited_answer", answer),
@@ -785,12 +851,15 @@ async def upload_document(
     file: UploadFile = File(...),
     department: str = Form("general"),
     access_level: str = Form("basic"),
+    classification: str = Form("internal"),
+    retention_days: Optional[int] = Form(None),
     token_payload: dict = Depends(validate_token),
 ):
     """Upload a document → store in MinIO → chunk → embed."""
     user = extract_user_info(token_payload)
     if user["access_level"] != "admin":
         raise HTTPException(status_code=403, detail="Only admins can upload documents")
+    enforce_rate_limit(user["user_id"])
 
     async with httpx.AsyncClient(timeout=120.0) as client:
         # 1. Upload to document service
@@ -803,6 +872,9 @@ async def upload_document(
                 "uploaded_by": user["username"],
                 "department": department,
                 "access_level": access_level,
+                "tenant_id": user["tenant_id"],
+                "classification": classification,
+                **({"retention_days": str(retention_days)} if retention_days is not None else {}),
             },
         )
         if doc_resp.status_code != 200:
@@ -830,6 +902,8 @@ async def upload_document(
                 "chunks": chunk_data.get("chunks", []),
                 "access_level": access_level,
                 "department": department,
+                "tenant_id": user["tenant_id"],
+                "classification": classification,
             },
         )
         embed_data = embed_resp.json()
@@ -864,6 +938,9 @@ async def ingest_url(
                 "uploaded_by": user["username"],
                 "department": req.department,
                 "access_level": req.access_level,
+                "tenant_id": user["tenant_id"],
+                "classification": req.classification,
+                "retention_days": req.retention_days,
             },
         )
         if doc_resp.status_code != 200:
@@ -894,6 +971,8 @@ async def ingest_url(
                 "chunks": chunk_data.get("chunks", []),
                 "access_level": req.access_level,
                 "department": req.department,
+                "tenant_id": user["tenant_id"],
+                "classification": req.classification,
             },
         )
         if embed_resp.status_code != 200:
@@ -981,20 +1060,61 @@ async def resolve_escalation(
 
 @app.get("/api/v1/logs")
 async def get_logs(limit: int = 50, token_payload: dict = Depends(validate_token)):
-    """Expose audit logs to admins."""
-    require_admin(token_payload)
+    """Expose audit logs to admins (scoped to their tenant)."""
+    user = require_admin(token_payload)
     async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.get(f"{AUDIT_SERVICE}/logs", params={"limit": limit})
+        resp = await client.get(
+            f"{AUDIT_SERVICE}/logs", params={"limit": limit, "tenant_id": user["tenant_id"]}
+        )
     return resp.json()
 
 
 @app.get("/api/v1/logs/stats")
 async def get_log_stats(token_payload: dict = Depends(validate_token)):
-    """Expose RAG pipeline metrics to admins."""
-    require_admin(token_payload)
+    """Expose RAG pipeline metrics to admins (scoped to their tenant)."""
+    user = require_admin(token_payload)
     async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.get(f"{AUDIT_SERVICE}/logs/stats")
+        resp = await client.get(
+            f"{AUDIT_SERVICE}/logs/stats", params={"tenant_id": user["tenant_id"]}
+        )
     return resp.json()
+
+
+@app.get("/api/v1/audit/export")
+async def export_audit(token_payload: dict = Depends(validate_token)):
+    """Export the tenant's audit trail as CSV (admin only)."""
+    user = require_admin(token_payload)
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.get(
+            f"{AUDIT_SERVICE}/logs/export", params={"tenant_id": user["tenant_id"]}
+        )
+    return Response(
+        content=resp.content,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=audit_logs.csv"},
+    )
+
+
+@app.delete("/api/v1/users/{user_id}/data")
+async def purge_user_data_endpoint(
+    user_id: str,
+    token_payload: dict = Depends(validate_token),
+):
+    """Right-to-be-forgotten: purge a user's audit logs, chat sessions and feedback (admin only)."""
+    require_admin(token_payload)
+    details: dict = {}
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        try:
+            r1 = await client.delete(f"{AUDIT_SERVICE}/users/{user_id}/data")
+            details["audit"] = r1.json()
+        except Exception as e:
+            details["audit"] = {"error": str(e)}
+        try:
+            r2 = await client.delete(f"{FEEDBACK_SERVICE}/users/{user_id}/data")
+            details["feedback"] = r2.json()
+        except Exception as e:
+            details["feedback"] = {"error": str(e)}
+    return {"status": "purged", "user_id": user_id, "details": details}
 
 
 @app.get("/api/v1/feedback")
@@ -1058,9 +1178,12 @@ async def delete_session(session_id: str, token_payload: dict = Depends(validate
 
 @app.get("/api/v1/documents")
 async def list_documents(token_payload: dict = Depends(validate_token)):
-    """List all uploaded documents."""
+    """List uploaded documents for the caller's tenant."""
+    user = extract_user_info(token_payload)
     async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.get(f"{DOCUMENT_SERVICE}/documents")
+        resp = await client.get(
+            f"{DOCUMENT_SERVICE}/documents", params={"tenant_id": user["tenant_id"]}
+        )
     return resp.json()
 
 
@@ -1069,9 +1192,15 @@ async def delete_document_endpoint(
     document_id: str,
     token_payload: dict = Depends(validate_token),
 ):
-    """Delete a document everywhere: Qdrant vectors, MinIO object, and PG rows (admin only)."""
-    require_admin(token_payload)
+    """Delete a document everywhere: Qdrant vectors, MinIO object, and PG rows (admin only, own tenant)."""
+    user = require_admin(token_payload)
     async with httpx.AsyncClient(timeout=60.0) as client:
+        # 0. Tenant guard — an admin can only delete documents in their own tenant.
+        meta_resp = await client.get(f"{DOCUMENT_SERVICE}/documents/{document_id}/meta")
+        if meta_resp.status_code == 404:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if meta_resp.status_code == 200 and meta_resp.json().get("tenant_id", "default") != user["tenant_id"]:
+            raise HTTPException(status_code=404, detail="Document not found")
         # 1. Purge vectors first (best effort — don't block delete if this fails)
         try:
             await client.delete(f"{EMBEDDING_SERVICE}/vectors/{document_id}")
@@ -1091,8 +1220,8 @@ async def reindex_document_endpoint(
     document_id: str,
     token_payload: dict = Depends(validate_token),
 ):
-    """Re-chunk and re-embed a document from its stored file (admin only)."""
-    require_admin(token_payload)
+    """Re-chunk and re-embed a document from its stored file (admin only, own tenant)."""
+    user = require_admin(token_payload)
     async with httpx.AsyncClient(timeout=120.0) as client:
         # 1. Fetch document metadata (path, filename, access level, department)
         meta_resp = await client.get(f"{DOCUMENT_SERVICE}/documents/{document_id}/meta")
@@ -1101,6 +1230,9 @@ async def reindex_document_endpoint(
         if meta_resp.status_code != 200:
             raise HTTPException(status_code=meta_resp.status_code, detail="Failed to read document metadata")
         meta = meta_resp.json()
+        # Tenant guard
+        if meta.get("tenant_id", "default") != user["tenant_id"]:
+            raise HTTPException(status_code=404, detail="Document not found")
 
         # 2. Remove existing vectors (chunks are cleared by the chunking step)
         try:
@@ -1129,21 +1261,154 @@ async def reindex_document_endpoint(
                 "chunks": chunk_data.get("chunks", []),
                 "access_level": meta.get("access_level", "basic"),
                 "department": meta.get("department", "general"),
+                "tenant_id": meta.get("tenant_id", "default"),
+                "classification": meta.get("classification", "internal"),
             },
         )
         if embed_resp.status_code != 200:
             raise HTTPException(status_code=embed_resp.status_code, detail="Re-embedding failed")
         embed_data = embed_resp.json()
 
+        # Governance: bump the document version on a successful re-index.
+        new_version = None
+        try:
+            bump = await client.post(f"{DOCUMENT_SERVICE}/documents/{document_id}/bump-version")
+            if bump.status_code == 200:
+                new_version = bump.json().get("version")
+        except Exception as e:
+            logger.warning(f"Version bump failed for {document_id}: {e}")
+
     return {
         "status": "success",
         "data": {
             "document_id": document_id,
             "filename": meta["filename"],
+            "version": new_version,
             "chunks_created": chunk_data.get("chunk_count", 0),
             "vectors_stored": embed_data.get("vectors_stored", 0),
         },
     }
+
+
+async def _run_retention_sweep() -> dict:
+    """Mark documents past their retention as expired and purge their vectors."""
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(f"{DOCUMENT_SERVICE}/governance/mark-expired")
+        data = resp.json() if resp.status_code == 200 else {"expired_document_ids": []}
+        ids = data.get("expired_document_ids", [])
+        purged = 0
+        for did in ids:
+            try:
+                await client.delete(f"{EMBEDDING_SERVICE}/vectors/{did}")
+                purged += 1
+            except Exception as e:
+                logger.warning(f"Vector purge failed for expired doc {did}: {e}")
+    return {"expired": len(ids), "vectors_purged": purged, "document_ids": ids}
+
+
+@app.post("/api/v1/governance/retention-sweep")
+async def retention_sweep(token_payload: dict = Depends(validate_token)):
+    """Expire documents past their retention period and remove their vectors (admin only)."""
+    require_admin(token_payload)
+    result = await _run_retention_sweep()
+    return {"status": "ok", **result}
+
+
+# ─── RAG evaluation harness ──────────────────────────────────
+class EvalItem(BaseModel):
+    question: str
+    expected_keywords: Optional[list] = None
+
+
+class EvalRequest(BaseModel):
+    test_set: Optional[list[EvalItem]] = None
+
+
+_EVAL_REFUSAL = ("do not contain this information", "could not find", "no relevant",
+                 "not enough information", "cannot provide")
+
+
+def _cosine(a, b) -> float:
+    return sum(x * y for x, y in zip(a, b)) if a and b else 0.0
+
+
+@app.post("/api/v1/eval/run")
+async def run_eval(req: Optional[EvalRequest] = None, token_payload: dict = Depends(validate_token)):
+    """Run a test set through the RAG pipeline and score faithfulness, answer
+    relevance, retrieval relevance, keyword hit-rate and refusals (admin only)."""
+    user = require_admin(token_payload)
+    items = (req.test_set if (req and req.test_set) else None) or []
+    if not items:
+        raise HTTPException(status_code=400, detail="Provide a test_set of {question, expected_keywords}")
+
+    results = []
+    async with httpx.AsyncClient(timeout=QUERY_TIMEOUT_SECONDS) as client:
+        async def _embed(text: str):
+            try:
+                r = await client.post(f"{EMBEDDING_SERVICE}/embed-query", json={"text": text[:2000]})
+                return r.json()["embedding"] if r.status_code == 200 else None
+            except Exception:
+                return None
+
+        for item in items:
+            rr = await client.post(
+                f"{RETRIEVAL_SERVICE}/retrieve",
+                json={"query": item.question, "top_k": 5,
+                      "access_level": user["access_level"], "tenant_id": user["tenant_id"]},
+            )
+            chunks = rr.json().get("chunks", []) if rr.status_code == 200 else []
+            if not chunks:
+                results.append({"question": item.question, "answer": "(no context retrieved)",
+                                "refused": True, "faithfulness": 0.0, "answer_relevance": 0.0,
+                                "retrieval_relevance": 0.0, "keyword_hit": None})
+                continue
+            lr = await client.post(f"{LLM_SERVICE}/generate", json={"query": item.question, "chunks": chunks})
+            answer = lr.json().get("answer", "") if lr.status_code == 200 else ""
+            context = " ".join(c.get("chunk_text", "") for c in chunks)[:4000]
+            va, vq, vc = await _embed(answer), await _embed(item.question), await _embed(context)
+            faith = round(max(0.0, min(1.0, _cosine(va, vc))), 4) if va and vc else None
+            arel = round(max(0.0, min(1.0, _cosine(va, vq))), 4) if va and vq else None
+            rrel = round(sum(c.get("relevance_score", 0) for c in chunks) / len(chunks), 4)
+            kws = item.expected_keywords or []
+            khit = round(sum(1 for k in kws if str(k).lower() in answer.lower()) / len(kws), 4) if kws else None
+            refused = any(p in answer.lower() for p in _EVAL_REFUSAL)
+            results.append({"question": item.question, "answer": answer[:300],
+                            "faithfulness": faith, "answer_relevance": arel,
+                            "retrieval_relevance": rrel, "keyword_hit": khit, "refused": refused})
+
+    def _avg(key):
+        vals = [r[key] for r in results if r.get(key) is not None]
+        return round(sum(vals) / len(vals), 4) if vals else None
+
+    summary = {
+        "count": len(results),
+        "avg_faithfulness": _avg("faithfulness"),
+        "avg_answer_relevance": _avg("answer_relevance"),
+        "avg_retrieval_relevance": _avg("retrieval_relevance"),
+        "avg_keyword_hit": _avg("keyword_hit"),
+        "refusal_rate": round(sum(1 for r in results if r.get("refused")) / len(results), 4) if results else 0,
+    }
+    return {"summary": summary, "results": results}
+
+
+@app.on_event("startup")
+async def _retention_scheduler():
+    """Optionally run the retention sweep on a fixed interval (set RETENTION_SWEEP_INTERVAL)."""
+    if RETENTION_SWEEP_INTERVAL <= 0:
+        return
+
+    async def _loop():
+        while True:
+            await asyncio.sleep(RETENTION_SWEEP_INTERVAL)
+            try:
+                r = await _run_retention_sweep()
+                if r["expired"]:
+                    logger.info(f"Scheduled retention sweep expired {r['expired']} document(s)")
+            except Exception as e:
+                logger.warning(f"Scheduled retention sweep failed: {e}")
+
+    asyncio.create_task(_loop())
+    logger.info(f"Retention sweep scheduler started ({RETENTION_SWEEP_INTERVAL}s)")
 
 
 @app.get("/api/v1/documents/{document_id}/download")
@@ -1171,7 +1436,23 @@ async def download_document(document_id: str, token_payload: dict = Depends(vali
             headers={"X-Source-URL": confluence_page_url}
         )
 
+    # Authorization: a user may only download a document at or below their
+    # access level (admins can access everything). This closes the hole where
+    # any authenticated user could fetch any document by ID.
+    user = extract_user_info(token_payload)
     async with httpx.AsyncClient(timeout=60.0) as client:
+        meta_resp = await client.get(f"{DOCUMENT_SERVICE}/documents/{document_id}/meta")
+        if meta_resp.status_code == 404:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if meta_resp.status_code == 200:
+            meta = meta_resp.json()
+            # Tenant isolation: never reveal another tenant's document (404, not 403).
+            if meta.get("tenant_id", "default") != user["tenant_id"]:
+                raise HTTPException(status_code=404, detail="Document not found")
+            doc_level = meta.get("access_level", "basic")
+            if _access_rank(user["access_level"]) < _access_rank(doc_level):
+                raise HTTPException(status_code=403, detail="You are not authorized to access this document")
+
         resp = await client.get(f"{DOCUMENT_SERVICE}/documents/{document_id}/download")
 
     if resp.status_code == 404:
@@ -1683,6 +1964,7 @@ async def sync_jira_tickets(
                         "uploaded_by": user["username"],
                         "department": "engineering",
                         "access_level": "basic",
+                        "tenant_id": user["tenant_id"],
                     },
                 )
                 if doc_resp.status_code != 200:
@@ -1714,6 +1996,7 @@ async def sync_jira_tickets(
                         "chunks": chunk_data.get("chunks", []),
                         "access_level": "basic",
                         "department": "engineering",
+                        "tenant_id": user["tenant_id"],
                     },
                 )
                 if embed_resp.status_code != 200:

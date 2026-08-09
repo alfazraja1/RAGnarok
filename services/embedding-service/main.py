@@ -52,6 +52,8 @@ class EmbedRequest(BaseModel):
     filename: str = ""
     access_level: str = "basic"
     department: str = "general"
+    tenant_id: str = "default"
+    classification: str = "internal"
     chunks: list[dict]
 
 
@@ -99,6 +101,8 @@ async def embed_chunks(req: EmbedRequest):
                     "token_count": chunk.get("token_count", 0),
                     "access_level": req.access_level,
                     "department": req.department,
+                    "tenant_id": req.tenant_id,
+                    "classification": req.classification,
                 },
             )
         )
