@@ -27,6 +27,7 @@ import ChatInterface from './components/ChatInterface';
 import ChatSessionsSidebar from './components/ChatSessionsSidebar';
 import DocumentUpload from './components/DocumentUpload';
 import DocumentList from './components/DocumentList';
+import DocumentsDashboard from './components/DocumentsDashboard';
 import AdminDashboard from './components/AdminDashboard';
 import { ChatSessionsProvider } from './contexts/ChatSessionsContext';
 
@@ -37,7 +38,7 @@ const App: React.FC = () => {
   const [initialized, setInitialized] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [refreshDocs, setRefreshDocs] = useState(0);
-  const [view, setView] = useState<'chat' | 'admin'>('chat');
+  const [view, setView] = useState<'chat' | 'admin' | 'documents'>('chat');
 
   useEffect(() => {
     keycloak
@@ -75,7 +76,12 @@ const App: React.FC = () => {
 
   const username = keycloak.tokenParsed?.preferred_username || 'User';
   const roles = keycloak.tokenParsed?.realm_access?.roles || [];
-  const isAdmin = roles.includes('admin');
+  const isSuperAdmin = roles.includes('super_admin');
+  // Organisation admins (and the legacy "admin" role) get the admin UI too.
+  const isAdmin = isSuperAdmin || roles.includes('org_admin') || roles.includes('admin');
+  // Knowledge-base management belongs to organisation admins only — a super
+  // admin is a platform role that manages organisation admins, not documents.
+  const isOrgAdmin = isAdmin && !isSuperAdmin;
 
   return (
     <ThemeProvider theme={theme}>
@@ -92,6 +98,17 @@ const App: React.FC = () => {
             <Typography variant="h6" sx={{ flexGrow: 1, fontWeight: 700 }}>
               RAGnarok
             </Typography>
+            {isOrgAdmin && (
+              <Button
+                startIcon={view === 'documents' ? <Chat /> : <FolderOpen />}
+                variant="outlined"
+                size="small"
+                onClick={() => setView(view === 'documents' ? 'chat' : 'documents')}
+                sx={{ mr: 1 }}
+              >
+                {view === 'documents' ? 'Chat' : 'Documents'}
+              </Button>
+            )}
             {isAdmin && (
               <Button
                 startIcon={view === 'admin' ? <Chat /> : <Dashboard />}
@@ -104,7 +121,7 @@ const App: React.FC = () => {
               </Button>
             )}
             <Chip
-              label={isAdmin ? 'Admin' : 'User'}
+              label={isSuperAdmin ? 'Super Admin' : isAdmin ? 'Org Admin' : 'User'}
               size="small"
               color={isAdmin ? 'primary' : 'default'}
               sx={{ mr: 1 }}
@@ -139,7 +156,7 @@ const App: React.FC = () => {
         >
           <Toolbar />
           <Box sx={{ p: 2, overflow: 'auto' }}>
-            {isAdmin ? (
+            {isOrgAdmin ? (
               <>
                 <DocumentUpload onUploadComplete={() => setRefreshDocs((n) => n + 1)} />
 
@@ -148,11 +165,24 @@ const App: React.FC = () => {
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
                   <FolderOpen fontSize="small" color="primary" />
                   <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
-                    Documents
+                    Recent Documents
                   </Typography>
                 </Box>
-                <DocumentList refreshTrigger={refreshDocs} />
+                {/* Only the latest few here — the dashboard has the full set. */}
+                <DocumentList
+                  refreshTrigger={refreshDocs}
+                  limit={4}
+                  onViewAll={() => setView('documents')}
+                />
               </>
+            ) : isSuperAdmin ? (
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1, mt: 4, px: 1, textAlign: 'center' }}>
+                <FolderOpen sx={{ color: 'text.disabled', fontSize: 40 }} />
+                <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                  Documents are managed by each organisation's admin. Use the Admin
+                  Dashboard to onboard organisation admins.
+                </Typography>
+              </Box>
             ) : (
               <ChatSessionsSidebar />
             )}
@@ -173,6 +203,8 @@ const App: React.FC = () => {
           <Toolbar />
           {view === 'admin' && isAdmin ? (
             <AdminDashboard />
+          ) : view === 'documents' && isOrgAdmin ? (
+            <DocumentsDashboard onBack={() => setView('chat')} />
           ) : (
             <ChatInterface />
           )}

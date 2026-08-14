@@ -229,16 +229,33 @@ def resolve_tenant(token_payload: dict) -> str:
     return "default"
 
 
+# ─── Organisation admin model ────────────────────────────────
+# super_admin → platform owner. May ONLY manage organisation admins.
+# org_admin   → organisation admin. Hard-isolated to their own organisation:
+#               may only see/manage members of that organisation.
+# user        → regular member of an organisation.
+# The legacy "admin" realm role is treated as an organisation admin so existing
+# accounts keep working.
+SUPER_ADMIN_ROLE = "super_admin"
+ORG_ADMIN_ROLE = "org_admin"
+BOOTSTRAP_SUPER_ADMIN = os.getenv("BOOTSTRAP_SUPER_ADMIN", "admin")
+
+
 def extract_user_info(token_payload: dict) -> dict:
     """Extract user info from token payload."""
     realm_roles = token_payload.get("realm_access", {}).get("roles", [])
-    access_level = "admin" if "admin" in realm_roles else "user"
+    is_super_admin = SUPER_ADMIN_ROLE in realm_roles
+    # A super admin is a platform role, not an organisation role.
+    is_org_admin = (ORG_ADMIN_ROLE in realm_roles or "admin" in realm_roles) and not is_super_admin
+    access_level = "admin" if (is_super_admin or is_org_admin) else "user"
     return {
         "user_id": token_payload.get("sub", "anonymous"),
         "username": token_payload.get("preferred_username", "anonymous"),
         "email": token_payload.get("email", ""),
         "roles": realm_roles,
         "access_level": access_level,
+        "is_super_admin": is_super_admin,
+        "is_org_admin": is_org_admin,
         "tenant_id": resolve_tenant(token_payload),
     }
 
@@ -316,11 +333,16 @@ class URLIngestRequest(BaseModel):
 
 class OnboardUserRequest(BaseModel):
     username: str
-    email: str
+    # Optional — defaults to <username>@<organisation>.
+    email: Optional[str] = None
     password: str
     role: str = "user"
     first_name: Optional[str] = None
     last_name: Optional[str] = None
+    # Organisation (tenant) the account belongs to. Required when a super admin
+    # creates an organisation admin; ignored (forced to the actor's own org)
+    # when an organisation admin creates a member.
+    organisation: Optional[str] = None
 
 
 class UpdatePasswordRequest(BaseModel):
@@ -346,6 +368,242 @@ def require_admin(token_payload: dict) -> dict:
     if user["access_level"] != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
     return user
+
+
+def require_org_admin(token_payload: dict) -> dict:
+    """Knowledge-base management belongs to organisation admins.
+
+    A super admin is a platform role — it manages organisation admins, not any
+    organisation's documents — so it is deliberately excluded here.
+    """
+    user = extract_user_info(token_payload)
+    if not user["is_org_admin"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only organisation admins can manage documents",
+        )
+    return user
+
+
+# ─── Keycloak admin helpers (organisation-aware user management) ─────────────
+async def _kc_admin_token(client: httpx.AsyncClient) -> str:
+    """Authenticate against Keycloak's admin API."""
+    try:
+        resp = await client.post(
+            f"{KEYCLOAK_URL}/realms/master/protocol/openid-connect/token",
+            data={
+                "client_id": "admin-cli",
+                "grant_type": "password",
+                "username": KEYCLOAK_ADMIN,
+                "password": KEYCLOAK_ADMIN_PASSWORD,
+            },
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Keycloak Admin authentication error: {e}")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=500, detail="Failed to authenticate with Keycloak admin client")
+    return resp.json()["access_token"]
+
+
+def _kc_user_org(kc_user: dict) -> str:
+    """Organisation of a Keycloak user: `tenant` attribute → email domain → default."""
+    attrs = kc_user.get("attributes") or {}
+    values = attrs.get("tenant") or []
+    if values and str(values[0]).strip():
+        return str(values[0]).strip().lower()
+    email = kc_user.get("email") or ""
+    if "@" in email:
+        return email.split("@", 1)[1].strip().lower()
+    return "default"
+
+
+def qualified_username(username: str, organisation: str) -> str:
+    """Namespace a username by organisation.
+
+    Keycloak usernames are unique per *realm*, but every organisation shares one
+    realm here — so without this, creating "john" for alfatech.com would collide
+    with an existing "john" in acme.com. Storing "john@alfatech.com" lets the
+    same name exist in any number of organisations.
+    """
+    name = (username or "").strip().lower()
+    if not name:
+        return name
+    if "@" in name:  # already qualified (or an email was supplied)
+        return name
+    return f"{name}@{organisation}"
+
+
+def display_username(kc_username: str, organisation: str) -> str:
+    """Strip the organisation suffix so the UI shows the short name."""
+    if not kc_username:
+        return kc_username
+    suffix = f"@{organisation}"
+    if organisation and kc_username.lower().endswith(suffix):
+        return kc_username[: -len(suffix)]
+    return kc_username
+
+
+def _role_from_names(role_names) -> str:
+    """Collapse Keycloak realm roles into this app's role model."""
+    if SUPER_ADMIN_ROLE in role_names:
+        return SUPER_ADMIN_ROLE
+    if ORG_ADMIN_ROLE in role_names or "admin" in role_names:
+        return ORG_ADMIN_ROLE
+    if "user" in role_names:
+        return "user"
+    return "none"
+
+
+async def _kc_fetch_user(client: httpx.AsyncClient, admin_token: str, user_id: str) -> tuple[dict, str]:
+    """Fetch a Keycloak user plus its collapsed role."""
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    user_resp = await client.get(
+        f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/{user_id}", headers=headers
+    )
+    if user_resp.status_code != 200:
+        raise HTTPException(status_code=404, detail="User not found")
+    kc_user = user_resp.json()
+    roles_resp = await client.get(
+        f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/{user_id}/role-mappings/realm/composite",
+        headers=headers,
+    )
+    names = [r["name"] for r in roles_resp.json()] if roles_resp.status_code == 200 else []
+    return kc_user, _role_from_names(names)
+
+
+def assert_can_manage(actor: dict, target_user: dict, target_role: str) -> None:
+    """Enforce who may administer whom.
+
+    * super admin → organisation admins only (never regular users).
+    * organisation admin → only accounts inside their own organisation, and
+      never a platform super admin.
+
+    Cross-organisation targets return 404 rather than 403 so an organisation
+    admin cannot probe for the existence of accounts in another organisation.
+    """
+    if actor["is_super_admin"]:
+        if target_role != ORG_ADMIN_ROLE:
+            raise HTTPException(
+                status_code=403,
+                detail="Super admin can only manage organisation admins",
+            )
+        return
+
+    if target_role == SUPER_ADMIN_ROLE:
+        raise HTTPException(status_code=404, detail="User not found")
+    if _kc_user_org(target_user) != actor["tenant_id"]:
+        raise HTTPException(status_code=404, detail="User not found")
+
+
+@app.on_event("startup")
+async def _bootstrap_org_admin_model():
+    """Best-effort Keycloak bootstrap for the organisation admin model:
+
+    1. create the `super_admin` / `org_admin` realm roles if missing,
+    2. promote the default admin account to `super_admin`,
+    3. add a `tenant` protocol mapper so the organisation travels in the JWT
+       (letting organisations be arbitrary names, not just email domains).
+
+    Every step is optional — if Keycloak is unreachable the app still runs and
+    tenant resolution falls back to the email domain.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            admin_token = await _kc_admin_token(client)
+            headers = {"Authorization": f"Bearer {admin_token}"}
+
+            # 1. Ensure realm roles exist
+            roles_resp = await client.get(
+                f"{KEYCLOAK_URL}/admin/realms/ragnarok/roles", headers=headers
+            )
+            existing = {r["name"] for r in roles_resp.json()} if roles_resp.status_code == 200 else set()
+            for role_name, desc in (
+                (SUPER_ADMIN_ROLE, "Platform admin: manages organisation admins only"),
+                (ORG_ADMIN_ROLE, "Organisation admin: manages members of one organisation"),
+            ):
+                if role_name not in existing:
+                    await client.post(
+                        f"{KEYCLOAK_URL}/admin/realms/ragnarok/roles",
+                        headers=headers,
+                        json={"name": role_name, "description": desc},
+                    )
+
+            # 2. Promote the bootstrap admin to super_admin
+            search = await client.get(
+                f"{KEYCLOAK_URL}/admin/realms/ragnarok/users",
+                headers=headers,
+                params={"username": BOOTSTRAP_SUPER_ADMIN, "exact": "true"},
+            )
+            if search.status_code == 200 and search.json():
+                boot_id = search.json()[0]["id"]
+                roles_resp = await client.get(
+                    f"{KEYCLOAK_URL}/admin/realms/ragnarok/roles", headers=headers
+                )
+                super_role = next(
+                    (r for r in roles_resp.json() if r["name"] == SUPER_ADMIN_ROLE), None
+                ) if roles_resp.status_code == 200 else None
+                if super_role:
+                    await client.post(
+                        f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/{boot_id}/role-mappings/realm",
+                        headers=headers,
+                        json=[super_role],
+                    )
+                    logger.info(f"Bootstrap: '{BOOTSTRAP_SUPER_ADMIN}' has the {SUPER_ADMIN_ROLE} role")
+
+            # 2b. Keycloak 24+ drops "unmanaged" user attributes by default,
+            #     which would silently discard our `tenant` tag. Allow admins
+            #     to manage them so the organisation actually persists.
+            try:
+                profile_resp = await client.get(
+                    f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/profile", headers=headers
+                )
+                if profile_resp.status_code == 200:
+                    profile = profile_resp.json()
+                    if profile.get("unmanagedAttributePolicy") != "ADMIN_EDIT":
+                        profile["unmanagedAttributePolicy"] = "ADMIN_EDIT"
+                        await client.put(
+                            f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/profile",
+                            headers=headers,
+                            json=profile,
+                        )
+                        logger.info("Bootstrap: enabled unmanaged user attributes (tenant tagging)")
+            except Exception as e:
+                logger.warning(f"Could not enable unmanaged attributes: {e}")
+
+            # 3. Ensure the `tenant` claim mapper exists on the app client
+            clients_resp = await client.get(
+                f"{KEYCLOAK_URL}/admin/realms/ragnarok/clients",
+                headers=headers,
+                params={"clientId": "ragnarok-app"},
+            )
+            if clients_resp.status_code == 200 and clients_resp.json():
+                cid = clients_resp.json()[0]["id"]
+                mappers = await client.get(
+                    f"{KEYCLOAK_URL}/admin/realms/ragnarok/clients/{cid}/protocol-mappers/models",
+                    headers=headers,
+                )
+                names = {m["name"] for m in mappers.json()} if mappers.status_code == 200 else set()
+                if "tenant" not in names:
+                    await client.post(
+                        f"{KEYCLOAK_URL}/admin/realms/ragnarok/clients/{cid}/protocol-mappers/models",
+                        headers=headers,
+                        json={
+                            "name": "tenant",
+                            "protocol": "openid-connect",
+                            "protocolMapper": "oidc-usermodel-attribute-mapper",
+                            "config": {
+                                "user.attribute": "tenant",
+                                "claim.name": "tenant",
+                                "jsonType.label": "String",
+                                "id.token.claim": "true",
+                                "access.token.claim": "true",
+                                "userinfo.token.claim": "true",
+                            },
+                        },
+                    )
+                    logger.info("Bootstrap: added `tenant` claim mapper to ragnarok-app client")
+    except Exception as e:
+        logger.warning(f"Organisation admin bootstrap skipped: {e}")
 
 
 # ─── Endpoints ───────────────────────────────────────────────
@@ -855,10 +1113,8 @@ async def upload_document(
     retention_days: Optional[int] = Form(None),
     token_payload: dict = Depends(validate_token),
 ):
-    """Upload a document → store in MinIO → chunk → embed."""
-    user = extract_user_info(token_payload)
-    if user["access_level"] != "admin":
-        raise HTTPException(status_code=403, detail="Only admins can upload documents")
+    """Upload a document → store in MinIO → chunk → embed (organisation admins only)."""
+    user = require_org_admin(token_payload)
     enforce_rate_limit(user["user_id"])
 
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -924,10 +1180,8 @@ async def ingest_url(
     req: URLIngestRequest,
     token_payload: dict = Depends(validate_token),
 ):
-    """Ingest a webpage URL → clean text → store in MinIO → chunk → embed."""
-    user = extract_user_info(token_payload)
-    if user["access_level"] != "admin":
-        raise HTTPException(status_code=403, detail="Only admins can ingest URLs")
+    """Ingest a webpage URL → clean text → store in MinIO → chunk → embed (org admins only)."""
+    user = require_org_admin(token_payload)
 
     async with httpx.AsyncClient(timeout=120.0) as client:
         # 1. Ingest via document service
@@ -1178,8 +1432,8 @@ async def delete_session(session_id: str, token_payload: dict = Depends(validate
 
 @app.get("/api/v1/documents")
 async def list_documents(token_payload: dict = Depends(validate_token)):
-    """List uploaded documents for the caller's tenant."""
-    user = extract_user_info(token_payload)
+    """List uploaded documents for the caller's organisation (org admins only)."""
+    user = require_org_admin(token_payload)
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(
             f"{DOCUMENT_SERVICE}/documents", params={"tenant_id": user["tenant_id"]}
@@ -1192,8 +1446,8 @@ async def delete_document_endpoint(
     document_id: str,
     token_payload: dict = Depends(validate_token),
 ):
-    """Delete a document everywhere: Qdrant vectors, MinIO object, and PG rows (admin only, own tenant)."""
-    user = require_admin(token_payload)
+    """Delete a document everywhere: Qdrant vectors, MinIO object, and PG rows (org admin, own organisation)."""
+    user = require_org_admin(token_payload)
     async with httpx.AsyncClient(timeout=60.0) as client:
         # 0. Tenant guard — an admin can only delete documents in their own tenant.
         meta_resp = await client.get(f"{DOCUMENT_SERVICE}/documents/{document_id}/meta")
@@ -1220,8 +1474,8 @@ async def reindex_document_endpoint(
     document_id: str,
     token_payload: dict = Depends(validate_token),
 ):
-    """Re-chunk and re-embed a document from its stored file (admin only, own tenant)."""
-    user = require_admin(token_payload)
+    """Re-chunk and re-embed a document from its stored file (org admin, own organisation)."""
+    user = require_org_admin(token_payload)
     async with httpx.AsyncClient(timeout=120.0) as client:
         # 1. Fetch document metadata (path, filename, access level, department)
         meta_resp = await client.get(f"{DOCUMENT_SERVICE}/documents/{document_id}/meta")
@@ -1308,8 +1562,8 @@ async def _run_retention_sweep() -> dict:
 
 @app.post("/api/v1/governance/retention-sweep")
 async def retention_sweep(token_payload: dict = Depends(validate_token)):
-    """Expire documents past their retention period and remove their vectors (admin only)."""
-    require_admin(token_payload)
+    """Expire documents past their retention period and remove their vectors (org admins only)."""
+    require_org_admin(token_payload)
     result = await _run_retention_sweep()
     return {"status": "ok", **result}
 
@@ -1573,47 +1827,85 @@ async def onboard_user(
     req: OnboardUserRequest,
     token_payload: dict = Depends(validate_token),
 ):
-    """Onboard a new user directly in Keycloak (Admin only)."""
-    user = extract_user_info(token_payload)
-    if user["access_level"] != "admin":
-        raise HTTPException(status_code=403, detail="Only admins can onboard users")
+    """Onboard a new account in Keycloak.
+
+    Authorization model:
+      * super admin        → may ONLY create organisation admins, and must say
+                             which organisation they belong to.
+      * organisation admin → may ONLY create regular members, always inside
+                             their own organisation (isolation is enforced
+                             server-side; the client cannot choose the org).
+    """
+    actor = require_admin(token_payload)
+
+    requested_role = (req.role or "user").strip().lower()
+    if requested_role == "admin":  # legacy alias
+        requested_role = ORG_ADMIN_ROLE
+
+    if actor["is_super_admin"]:
+        if requested_role != ORG_ADMIN_ROLE:
+            raise HTTPException(
+                status_code=403,
+                detail="Super admin can only create organisation admins (role must be 'org_admin')",
+            )
+        organisation = (req.organisation or "").strip().lower()
+        if not organisation:
+            raise HTTPException(
+                status_code=400,
+                detail="An 'organisation' is required when creating an organisation admin",
+            )
+    else:
+        if requested_role != "user":
+            raise HTTPException(
+                status_code=403,
+                detail="Organisation admins can only create regular users in their own organisation",
+            )
+        organisation = actor["tenant_id"]
+        if req.organisation and req.organisation.strip().lower() != organisation:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only create users inside your own organisation",
+            )
+
+    # The organisation doubles as the account's email domain so tenant
+    # resolution is consistent whether it comes from the `tenant` claim or the
+    # email fallback — that keeps isolation intact either way.
+    short_name = (req.username or "").strip().lower().split("@", 1)[0]
+    email = (req.email or "").strip().lower() or f"{short_name}@{organisation}"
+    email_domain = email.split("@", 1)[1].strip().lower() if "@" in email else ""
+    if email_domain != organisation:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Email domain must match the organisation '{organisation}' (e.g. {short_name}@{organisation})",
+        )
+
+    # Usernames are unique per realm, so scope them to the organisation. This is
+    # what lets the same person-name be onboarded into several organisations.
+    kc_username = qualified_username(short_name, organisation)
 
     # Connect to Keycloak Admin REST API to create the user
     async with httpx.AsyncClient(timeout=30.0) as client:
         # 1. Get Keycloak Admin token
-        try:
-            token_resp = await client.post(
-                f"{KEYCLOAK_URL}/realms/master/protocol/openid-connect/token",
-                data={
-                    "client_id": "admin-cli",
-                    "grant_type": "password",
-                    "username": KEYCLOAK_ADMIN,
-                    "password": KEYCLOAK_ADMIN_PASSWORD
-                }
-            )
-            if token_resp.status_code != 200:
-                raise HTTPException(status_code=500, detail="Failed to authenticate with Keycloak admin client")
-            admin_token = token_resp.json()["access_token"]
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Keycloak Admin authentication error: {str(e)}")
+        admin_token = await _kc_admin_token(client)
 
-        # 2. Create User
-        first_name = req.first_name if req.first_name else req.username
-        last_name = req.last_name if req.last_name else req.username
+        # 2. Create User (tagged with its organisation for isolation)
+        first_name = req.first_name if req.first_name else short_name
+        last_name = req.last_name if req.last_name else short_name
         user_payload = {
-            "username": req.username,
-            "email": req.email,
+            "username": kc_username,
+            "email": email,
             "enabled": True,
             "emailVerified": True,
             "firstName": first_name,
             "lastName": last_name,
+            "attributes": {"tenant": [organisation]},
             "credentials": [{
                 "type": "password",
                 "value": req.password,
                 "temporary": False
             }]
         }
-        
+
         create_resp = await client.post(
             f"{KEYCLOAK_URL}/admin/realms/ragnarok/users",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -1621,7 +1913,12 @@ async def onboard_user(
         )
         
         if create_resp.status_code == 409:
-            raise HTTPException(status_code=400, detail="Username or email already exists")
+            # Usernames/emails are namespaced per organisation, so a clash here
+            # really is a duplicate inside *this* organisation.
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{short_name}' already exists in organisation '{organisation}'",
+            )
         if create_resp.status_code != 201:
             raise HTTPException(status_code=500, detail=f"Failed to create user in Keycloak: {create_resp.text}")
 
@@ -1630,8 +1927,9 @@ async def onboard_user(
         if not location:
             # Fallback: search for user by username
             search_resp = await client.get(
-                f"{KEYCLOAK_URL}/admin/realms/ragnarok/users?username={req.username}",
-                headers={"Authorization": f"Bearer {admin_token}"}
+                f"{KEYCLOAK_URL}/admin/realms/ragnarok/users",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                params={"username": kc_username, "exact": "true"},
             )
             if search_resp.status_code != 200 or not search_resp.json():
                 raise HTTPException(status_code=500, detail="User created but could not retrieve details")
@@ -1648,63 +1946,62 @@ async def onboard_user(
             raise HTTPException(status_code=500, detail="Failed to retrieve Keycloak realm roles")
         
         roles = roles_resp.json()
-        target_role = next((r for r in roles if r["name"] == req.role), None)
-        if not target_role:
-            raise HTTPException(status_code=400, detail=f"Target role '{req.role}' not found in Keycloak")
 
-        # 5. Map Role to User
+        # 5. Map roles. Organisation admins also get the legacy "admin" role so
+        #    existing admin-gated features keep working, plus "user".
+        wanted = [requested_role, "user"]
+        if requested_role == ORG_ADMIN_ROLE:
+            wanted.insert(1, "admin")
+
+        to_assign = [r for r in roles if r["name"] in wanted]
+        missing = [n for n in wanted if not any(r["name"] == n for r in roles)]
+        if requested_role in missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Target role '{requested_role}' not found in Keycloak",
+            )
         role_map_resp = await client.post(
             f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/{user_id}/role-mappings/realm",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json=[target_role]
+            json=to_assign,
         )
-        if role_map_resp.status_code != 204 and role_map_resp.status_code != 200:
+        if role_map_resp.status_code not in (200, 204):
             raise HTTPException(status_code=500, detail="Failed to assign role to user")
 
-        # If admin is requested, we map both "admin" and "user" roles (Keycloak standard)
-        if req.role == "admin":
-            user_role = next((r for r in roles if r["name"] == "user"), None)
-            if user_role:
-                await client.post(
-                    f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/{user_id}/role-mappings/realm",
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                    json=[user_role]
-                )
-
-    return {"status": "success", "message": f"User '{req.username}' onboarded successfully with role '{req.role}'"}
+    label = "Organisation admin" if requested_role == ORG_ADMIN_ROLE else "User"
+    return {
+        "status": "success",
+        "message": (
+            f"{label} '{short_name}' onboarded into organisation '{organisation}'. "
+            f"Sign in as: {kc_username}"
+        ),
+        "organisation": organisation,
+        "role": requested_role,
+        "username": short_name,
+        "login_username": kc_username,
+    }
 
 
 @app.get("/api/v1/users")
 async def list_users(
     token_payload: dict = Depends(validate_token),
 ):
-    """Retrieve all users in the realm with roles (Admin only)."""
-    user = extract_user_info(token_payload)
-    if user["access_level"] != "admin":
-        raise HTTPException(status_code=403, detail="Only admins can list users")
+    """List accounts this admin is allowed to see.
+
+      * super admin        → organisation admins only (across all organisations).
+      * organisation admin → only members of their own organisation; accounts in
+                             other organisations are never returned.
+    """
+    actor = require_admin(token_payload)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # Get admin token
-        try:
-            token_resp = await client.post(
-                f"{KEYCLOAK_URL}/realms/master/protocol/openid-connect/token",
-                data={
-                    "client_id": "admin-cli",
-                    "grant_type": "password",
-                    "username": KEYCLOAK_ADMIN,
-                    "password": KEYCLOAK_ADMIN_PASSWORD
-                }
-            )
-            if token_resp.status_code != 200:
-                raise HTTPException(status_code=500, detail="Failed to authenticate with Keycloak admin client")
-            admin_token = token_resp.json()["access_token"]
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Keycloak Admin authentication error: {str(e)}")
+        admin_token = await _kc_admin_token(client)
 
-        # Fetch all users
+        # briefRepresentation=false so Keycloak returns the `tenant` attribute
         users_resp = await client.get(
             f"{KEYCLOAK_URL}/admin/realms/ragnarok/users",
-            headers={"Authorization": f"Bearer {admin_token}"}
+            headers={"Authorization": f"Bearer {admin_token}"},
+            params={"briefRepresentation": "false", "max": 1000},
         )
         if users_resp.status_code != 200:
             raise HTTPException(status_code=500, detail="Failed to retrieve users from Keycloak")
@@ -1718,13 +2015,7 @@ async def list_users(
                     headers={"Authorization": f"Bearer {admin_token}"}
                 )
                 if roles_resp.status_code == 200:
-                    role_names = [r["name"] for r in roles_resp.json()]
-                    if "admin" in role_names:
-                        u["role"] = "admin"
-                    elif "user" in role_names:
-                        u["role"] = "user"
-                    else:
-                        u["role"] = "none"
+                    u["role"] = _role_from_names([r["name"] for r in roles_resp.json()])
                 else:
                     u["role"] = "unknown"
             except Exception:
@@ -1732,21 +2023,33 @@ async def list_users(
 
         await asyncio.gather(*(fetch_user_roles(u) for u in users))
 
-        # Return formatted users list
-        formatted_users = []
-        for u in users:
-            formatted_users.append({
+        # ─── Visibility filter (organisation isolation) ───
+        if actor["is_super_admin"]:
+            visible = [u for u in users if u.get("role") == ORG_ADMIN_ROLE]
+        else:
+            visible = [
+                u for u in users
+                if u.get("role") != SUPER_ADMIN_ROLE
+                and _kc_user_org(u) == actor["tenant_id"]
+            ]
+
+        result = []
+        for u in visible:
+            org = _kc_user_org(u)
+            result.append({
                 "id": u.get("id"),
-                "username": u.get("username"),
+                # Short name for display; login_username is the realm-unique one.
+                "username": display_username(u.get("username", ""), org),
+                "login_username": u.get("username", ""),
                 "email": u.get("email", ""),
                 "first_name": u.get("firstName", ""),
                 "last_name": u.get("lastName", ""),
                 "role": u.get("role", "user"),
+                "organisation": org,
                 "enabled": u.get("enabled", True),
-                "created_timestamp": u.get("createdTimestamp")
+                "created_timestamp": u.get("createdTimestamp"),
             })
-
-        return formatted_users
+        return result
 
 
 @app.put("/api/v1/users/{user_id}/password")
@@ -1755,28 +2058,16 @@ async def update_user_password(
     req: UpdatePasswordRequest,
     token_payload: dict = Depends(validate_token),
 ):
-    """Update password for a user (Admin only)."""
-    user = extract_user_info(token_payload)
-    if user["access_level"] != "admin":
-        raise HTTPException(status_code=403, detail="Only admins can update passwords")
+    """Reset a password for an account this admin is allowed to manage."""
+    actor = require_admin(token_payload)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # Get admin token
-        try:
-            token_resp = await client.post(
-                f"{KEYCLOAK_URL}/realms/master/protocol/openid-connect/token",
-                data={
-                    "client_id": "admin-cli",
-                    "grant_type": "password",
-                    "username": KEYCLOAK_ADMIN,
-                    "password": KEYCLOAK_ADMIN_PASSWORD
-                }
-            )
-            if token_resp.status_code != 200:
-                raise HTTPException(status_code=500, detail="Failed to authenticate with Keycloak admin client")
-            admin_token = token_resp.json()["access_token"]
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Keycloak Admin authentication error: {str(e)}")
+        admin_token = await _kc_admin_token(client)
+
+        # Organisation isolation: super admin → org admins only; org admin →
+        # only accounts inside their own organisation.
+        target_user, target_role = await _kc_fetch_user(client, admin_token, user_id)
+        assert_can_manage(actor, target_user, target_role)
 
         # Reset user password in Keycloak
         reset_payload = {
@@ -1800,43 +2091,21 @@ async def delete_user(
     user_id: str,
     token_payload: dict = Depends(validate_token),
 ):
-    """Delete a user from the realm (Admin only)."""
-    current_user = extract_user_info(token_payload)
-    if current_user["access_level"] != "admin":
-        raise HTTPException(status_code=403, detail="Only admins can delete users")
+    """Delete an account this admin is allowed to manage."""
+    current_user = require_admin(token_payload)
 
     # Safety Check: Prevent self-deletion
     if current_user["user_id"] == user_id:
         raise HTTPException(status_code=400, detail="Cannot delete your own admin account")
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # Get admin token
-        try:
-            token_resp = await client.post(
-                f"{KEYCLOAK_URL}/realms/master/protocol/openid-connect/token",
-                data={
-                    "client_id": "admin-cli",
-                    "grant_type": "password",
-                    "username": KEYCLOAK_ADMIN,
-                    "password": KEYCLOAK_ADMIN_PASSWORD
-                }
-            )
-            if token_resp.status_code != 200:
-                raise HTTPException(status_code=500, detail="Failed to authenticate with Keycloak admin client")
-            admin_token = token_resp.json()["access_token"]
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Keycloak Admin authentication error: {str(e)}")
+        admin_token = await _kc_admin_token(client)
 
-        # Fetch user details first to check username
-        user_resp = await client.get(
-            f"{KEYCLOAK_URL}/admin/realms/ragnarok/users/{user_id}",
-            headers={"Authorization": f"Bearer {admin_token}"}
-        )
-        if user_resp.status_code != 200:
-            raise HTTPException(status_code=404, detail="User not found in Keycloak")
+        # Fetch target + enforce organisation isolation before deleting.
+        user_data, target_role = await _kc_fetch_user(client, admin_token, user_id)
+        assert_can_manage(current_user, user_data, target_role)
 
-        user_data = user_resp.json()
-        if user_data.get("username") == "admin":
+        if user_data.get("username") == BOOTSTRAP_SUPER_ADMIN:
             raise HTTPException(status_code=400, detail="Cannot delete default admin account")
 
         # Delete user

@@ -482,7 +482,8 @@ export async function onboardUser(
   password: string,
   role: string,
   firstName?: string,
-  lastName?: string
+  lastName?: string,
+  organisation?: string
 ): Promise<{ status: string; message: string }> {
   const headers = await getHeaders();
   const response = await fetch(`${API_BASE}/onboard-user`, {
@@ -495,6 +496,7 @@ export async function onboardUser(
       role,
       first_name: firstName,
       last_name: lastName,
+      organisation,
     }),
   });
   if (!response.ok) {
@@ -507,10 +509,13 @@ export async function onboardUser(
 export interface User {
   id: string;
   username: string;
+  /** Realm-unique sign-in name (username@organisation). */
+  login_username?: string;
   email: string;
   first_name: string;
   last_name: string;
   role: string;
+  organisation?: string;
   enabled: boolean;
   created_timestamp?: number;
 }

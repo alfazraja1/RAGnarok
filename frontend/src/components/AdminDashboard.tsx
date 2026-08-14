@@ -553,20 +553,36 @@ const ServiceLogsTab: React.FC = () => {
 
 // ─── Onboard User Tab ──────────────────────────────────────────────────────
 const OnboardUserTab: React.FC = () => {
+  // Super admins may ONLY create organisation admins (and must name the org).
+  // Organisation admins may only create members of their own organisation.
+  const roles = keycloak.tokenParsed?.realm_access?.roles || [];
+  const isSuperAdmin = roles.includes('super_admin');
+  const ownOrg =
+    (keycloak.tokenParsed as { tenant?: string } | undefined)?.tenant ||
+    (keycloak.tokenParsed?.email || '').split('@')[1] ||
+    'default';
+
   const [username, setUsername] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [role, setRole] = useState('user');
+  const [organisation, setOrganisation] = useState('');
   const [loading, setLoading] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const role = isSuperAdmin ? 'org_admin' : 'user';
+  const targetOrg = (isSuperAdmin ? organisation : ownOrg).trim().toLowerCase();
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!username.trim() || !email.trim() || !password.trim() || !firstName.trim() || !lastName.trim()) {
+    if (!username.trim() || !password.trim() || !firstName.trim() || !lastName.trim()) {
       setErrorMsg('Please fill in all fields');
+      return;
+    }
+    if (isSuperAdmin && !organisation.trim()) {
+      setErrorMsg('An organisation is required when creating an organisation admin');
       return;
     }
 
@@ -575,14 +591,18 @@ const OnboardUserTab: React.FC = () => {
     setSuccessMsg(null);
 
     try {
-      const resp = await onboardUser(username, email, password, role, firstName, lastName);
-      setSuccessMsg(resp.message || `User '${username}' onboarded successfully!`);
+      // The email domain must match the organisation so tenant isolation holds.
+      const finalEmail = email.trim() || `${username.trim()}@${targetOrg}`;
+      const resp = await onboardUser(
+        username, finalEmail, password, role, firstName, lastName, targetOrg
+      );
+      setSuccessMsg(resp.message || `'${username}' onboarded successfully!`);
       setUsername('');
       setFirstName('');
       setLastName('');
       setEmail('');
       setPassword('');
-      setRole('user');
+      setOrganisation('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to onboard user');
     } finally {
@@ -593,8 +613,13 @@ const OnboardUserTab: React.FC = () => {
   return (
     <Box sx={{ p: 3, maxWidth: 500, mx: 'auto' }}>
       <Paper sx={{ p: 4, mt: 4 }}>
-        <Typography variant="h6" sx={{ fontWeight: 700, mb: 3, textAlign: 'center' }}>
-          Onboard New User
+        <Typography variant="h6" sx={{ fontWeight: 700, mb: 1, textAlign: 'center' }}>
+          {isSuperAdmin ? 'Onboard Organisation Admin' : 'Onboard User'}
+        </Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 3, textAlign: 'center' }}>
+          {isSuperAdmin
+            ? 'As a super admin you can only create organisation admins. Each one is isolated to their own organisation.'
+            : `New members are created inside your organisation (${ownOrg}) and cannot see other organisations.`}
         </Typography>
 
         <Box component="form" onSubmit={handleSubmit} sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
@@ -610,6 +635,11 @@ const OnboardUserTab: React.FC = () => {
             fullWidth
             disabled={loading}
             size="small"
+            helperText={
+              targetOrg
+                ? `Signs in as ${(username || 'johndoe').trim().toLowerCase()}@${targetOrg} — the same name can be reused in other organisations`
+                : 'The same name can be reused in other organisations'
+            }
           />
 
           <Box sx={{ display: 'flex', gap: 2 }}>
@@ -635,16 +665,39 @@ const OnboardUserTab: React.FC = () => {
             />
           </Box>
 
+          {isSuperAdmin ? (
+            <TextField
+              label="Organisation"
+              placeholder="acme.com"
+              value={organisation}
+              onChange={(e) => setOrganisation(e.target.value)}
+              required
+              fullWidth
+              disabled={loading}
+              size="small"
+              helperText="The organisation this admin will own. Doubles as the email domain."
+            />
+          ) : (
+            <TextField
+              label="Organisation"
+              value={ownOrg}
+              fullWidth
+              disabled
+              size="small"
+              helperText="Locked to your organisation"
+            />
+          )}
+
           <TextField
             label="Email Address"
             type="email"
-            placeholder="johndoe@company.com"
+            placeholder={targetOrg ? `${username || 'johndoe'}@${targetOrg}` : 'johndoe@company.com'}
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            required
             fullWidth
             disabled={loading}
             size="small"
+            helperText={`Optional — defaults to username@${targetOrg || 'organisation'}. Domain must match the organisation.`}
           />
 
           <TextField
@@ -659,19 +712,18 @@ const OnboardUserTab: React.FC = () => {
             size="small"
           />
 
-          <FormControl size="small" fullWidth>
-            <InputLabel id="role-select-label">Assign Role</InputLabel>
-            <Select
-              labelId="role-select-label"
-              value={role}
-              label="Assign Role"
-              onChange={(e) => setRole(e.target.value)}
-              disabled={loading}
-            >
-              <MenuItem value="user">Standard User (user)</MenuItem>
-              <MenuItem value="admin">Administrator (admin)</MenuItem>
-            </Select>
-          </FormControl>
+          <TextField
+            label="Assigned Role"
+            value={isSuperAdmin ? 'Organisation Admin (org_admin)' : 'Standard User (user)'}
+            fullWidth
+            disabled
+            size="small"
+            helperText={
+              isSuperAdmin
+                ? 'Super admins can only create organisation admins'
+                : 'Organisation admins can only create standard users'
+            }
+          />
 
           <Button
             type="submit"
@@ -681,7 +733,13 @@ const OnboardUserTab: React.FC = () => {
             fullWidth
             sx={{ mt: 1, py: 1 }}
           >
-            {loading ? <CircularProgress size={24} color="inherit" /> : 'Onboard User'}
+            {loading ? (
+              <CircularProgress size={24} color="inherit" />
+            ) : isSuperAdmin ? (
+              'Onboard Organisation Admin'
+            ) : (
+              'Onboard User'
+            )}
           </Button>
         </Box>
       </Paper>
@@ -790,6 +848,7 @@ const ManageUsersTab: React.FC = () => {
                 <TableCell sx={{ fontWeight: 'bold' }}>Username</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }}>Full Name</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }}>Email</TableCell>
+                <TableCell sx={{ fontWeight: 'bold' }}>Organisation</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }}>Role</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }}>Date Created</TableCell>
                 <TableCell sx={{ fontWeight: 'bold' }} align="right">Actions</TableCell>
@@ -805,13 +864,23 @@ const ManageUsersTab: React.FC = () => {
                 
                 return (
                   <TableRow key={u.id} hover>
-                    <TableCell>{u.username}</TableCell>
+                    <TableCell>
+                      {u.username}
+                      {u.login_username && u.login_username !== u.username && (
+                        <Typography variant="caption" display="block" color="text.secondary">
+                          signs in as {u.login_username}
+                        </Typography>
+                      )}
+                    </TableCell>
                     <TableCell>{`${u.first_name} ${u.last_name}`.trim() || 'N/A'}</TableCell>
                     <TableCell>{u.email || 'N/A'}</TableCell>
                     <TableCell>
-                      <Chip 
-                        label={u.role.toUpperCase()} 
-                        color={u.role === 'admin' ? 'secondary' : 'default'}
+                      <Chip label={u.organisation || 'default'} size="small" variant="outlined" />
+                    </TableCell>
+                    <TableCell>
+                      <Chip
+                        label={u.role === 'org_admin' ? 'ORG ADMIN' : u.role.toUpperCase()}
+                        color={u.role === 'org_admin' || u.role === 'admin' ? 'secondary' : 'default'}
                         size="small"
                       />
                     </TableCell>
