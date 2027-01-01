@@ -1,8 +1,10 @@
-# RAGnarok — Enterprise Knowledge Copilot
+# RAGForge — Enterprise Knowledge Copilot
 
 A fully working Proof of Concept (POC) demonstrating a RAG-based enterprise knowledge assistant with **inline citations**, **confidence scoring**, **explainability**, **RBAC**, **feedback collection**, and **query audit logging**.
 
 Built with 100% free/open-source technologies. Runs entirely locally using Docker Compose.
+
+
 
 ---
 
